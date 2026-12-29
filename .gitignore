@@ -1,4 +1,5 @@
 bin/
+voices/.build/
 *.wav
 test-inbox/
 .DS_Store

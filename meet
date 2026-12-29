@@ -10,18 +10,23 @@
   meet doctor            check the setup and list input devices
   meet inputs [--json]   input devices and which one the next recording uses
   meet config [--inbox DIR] [--mic NAME] [--prompt TEXT] [--get KEY]
+  meet voices [--json]   people whose voice is known; also: scan, name, reject, forget
 
 Config: ~/.config/meet/config (KEY=VALUE); environment variables override it.
 """
 
 import argparse
 import array
+import contextlib
 import datetime as dt
 import difflib
+import fcntl
 import json
 import math
+import operator
 import os
 import re
+import secrets
 import shutil
 import signal
 import struct
@@ -48,6 +53,10 @@ RECORDINGS = DATA / "recordings"
 CURRENT = DATA / "current.json"
 HISTORY = DATA / "history.json"  # last finished transcripts, for the menu bar app
 TAGS = DATA / "tags.json"        # tags used so far {tag: {count, last}}, for tag suggestions
+VOICES = DATA / "voices.json"    # people's voice embeddings (no audio), for naming "Them"
+VOICES_LOCK = DATA / "voices.lock"  # held for every write of VOICES and of a recording's voices.json
+VOICES_BIN = ROOT / "bin" / "meet-voices"
+VOICES_MODELS = DATA / "models" / "voices"
 LOG = Path.home() / "Library" / "Logs" / "meet" / "meet.log"
 CONFIG_FILE = Path.home() / ".config" / "meet" / "config"
 FIXES_FILE = CONFIG_FILE.with_name("fixes")  # "heard => meant" lines applied to every transcript
@@ -61,6 +70,27 @@ BLEED_QUIET = 0.5       # "Me" overlapping "Them" at < this x your normal loudne
 TAG_WAIT = 10 * 60      # after a --tags-later stop, wait this long (from the stop) for `meet tag`
 RESTART_FILE = "restart-system"  # dropped in the recording dir; the recorder rebuilds its system tap
 RESTART_WAIT = 5.0      # the recorder checks for it every 2 s
+
+# Voice recognition. A false name is much worse than a missing one: every check below must pass.
+VOICE_DIMS = {"a": 256, "b": 192}  # embedding size of the two models
+VOICE_MIN_SECONDS = 10.0  # clean speech a voice needs before it can be named or enrolled...
+VOICE_MIN_PIECES = 3      # ...in at least this many separate pieces
+VOICE_MIN_A, VOICE_MIN_B = 0.70, 0.60        # similarity of the whole voice to the person
+VOICE_MARGIN_A, VOICE_MARGIN_B = 0.15, 0.15  # and its lead over the runner-up (or a rejected voice)
+VOICE_PIECE_A, VOICE_PIECE_B = 0.40, 0.35    # similarity of one short piece to the person, or to another piece
+VOICE_AGREE = 0.7         # share of the pieces that must point to the person on their own
+VOICE_SAME = 0.8          # two voices this similar in both models are the same voice, when undoing a name
+VOICE_COVER = 0.6         # share of a text segment its speaker must cover
+VOICE_OTHERS = 0.15       # and the most that everyone else may cover
+VOICE_SAMPLES = 10        # newest samples kept per person
+VOICE_NAME_MAX = 60
+VOICE_KEEP = 3            # analyses kept per recording: the user may act on a list a newer scan replaced
+VOICE_SCAN_LAST = 600.0   # while recording, look at the last 10 min only
+VOICE_TIMEOUT = 60        # helper time limit: this + VOICE_TIMEOUT_RATE x audio seconds, at most VOICE_TIMEOUT_MAX
+VOICE_TIMEOUT_RATE = 0.03  # (measured: 14 s for 36 min)
+VOICE_TIMEOUT_MAX = 240
+VOICE_LOCK_WAIT = 10.0
+VOICE_STALE_EXIT = 3      # exit code when a scan's token is too old (the app rescans)
 
 
 # ---------------------------------------------------------------- utilities
@@ -178,7 +208,7 @@ def harden_private_dirs():
         for child in RECORDINGS.iterdir():
             if not child.is_symlink() and child.is_dir():
                 chmod_nosymlink(child, 0o700)
-    for path in (CONFIG_FILE, FIXES_FILE, LOG, CURRENT, HISTORY, TAGS):
+    for path in (CONFIG_FILE, FIXES_FILE, LOG, CURRENT, HISTORY, TAGS, VOICES):
         if not path.is_symlink() and path.is_file():
             chmod_nosymlink(path, 0o600)
 
@@ -229,10 +259,10 @@ def read_json(path, default=None):
         return default
 
 
-def write_json(path, obj):
+def write_json(path, obj, indent=2):
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    text = json.dumps(obj, indent=2, ensure_ascii=False)
+    text = json.dumps(obj, indent=indent, ensure_ascii=False)
     with open_private(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, encoding="utf-8") as f:
         f.write(text)
     os.replace(tmp, path)
@@ -585,21 +615,23 @@ def detect_languages(segs, whisper_langs):
 
 def build_body(segs):
     segs = sorted(segs, key=lambda s: s["start"])
-    blocks = []  # [(marker_seconds, [[speaker, end, text], ...])]
+    blocks = []  # [(marker_seconds, [[(speaker, name), end, text], ...])]
     for s in segs:
         if not blocks or s["start"] - blocks[-1][0] >= TIMESTAMP_EVERY:
             blocks.append((s["start"], []))
         turns = blocks[-1][1]
-        if turns and turns[-1][0] == s["speaker"] and s["start"] - turns[-1][1] < JOIN_GAP:
+        who = (s["speaker"], s.get("name"))
+        if turns and turns[-1][0] == who and s["start"] - turns[-1][1] < JOIN_GAP:
             turns[-1][1] = s["end"]
             turns[-1][2] += " " + s["text"]
         else:
-            turns.append([s["speaker"], s["end"], s["text"]])
+            turns.append([who, s["end"], s["text"]])
     out = []
     for marker, turns in blocks:
         out.append(f"**[{hms(marker)}]**\n")
-        for speaker, _, text in turns:
-            out.append(f"**{speaker}:** {text}\n")
+        for (speaker, name), _, text in turns:
+            # The name goes after the label: downstream readers only accept **Me:** and **Them:**.
+            out.append(f"**{speaker}:** " + (f"[{name}] " if name else "") + f"{text}\n")
     return "\n".join(out) if out else "_No speech detected._\n"
 
 
@@ -610,6 +642,7 @@ def yaml_str(s):
 def render_markdown(info, started, ended, segs, langs):
     title = info.get("title") or info.get("name") or info["initiative"]
     tags = list(dict.fromkeys(info.get("tags") or []))  # only what the user typed at `meet stop`
+    speakers = list(dict.fromkeys(s["name"] for s in sorted(segs, key=lambda s: s["start"]) if s.get("name")))
     lang = langs[0] if len(langs) == 1 else ("[" + ", ".join(langs) + "]" if langs else "unknown")
     fm = [
         "---",
@@ -621,6 +654,7 @@ def render_markdown(info, started, ended, segs, langs):
         f"initiative: {info['initiative']}",
         f"language: {lang}",
         "tags: [" + ", ".join(tags) + "]",
+        *(["speakers: [" + ", ".join(yaml_str(n) for n in speakers) + "]"] if speakers else []),
         "source: local-recording",
         "---",
     ]
@@ -695,6 +729,548 @@ def recording_dirs():
     return found
 
 
+# ---------------------------------------------------------------- voices: who is speaking
+
+def dot(u, v):
+    return sum(map(operator.mul, u, v))
+
+
+def unit(vec):
+    """`vec` scaled to length 1, or None if it has no direction."""
+    norm = math.sqrt(dot(vec, vec))
+    return [round(x / norm, 6) for x in vec] if norm > 1e-6 else None
+
+
+def is_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) < 1e12  # false for NaN too
+
+
+def clean_embedding(item):
+    """{"a": unit vector, "b": unit vector} from untrusted JSON, or None if either is malformed."""
+    out = {}
+    for model, size in VOICE_DIMS.items():
+        vec = item.get(model) if isinstance(item, dict) else None
+        if not isinstance(vec, list) or len(vec) != size or not all(map(is_number, vec)):
+            return None
+        out[model] = unit(vec)
+        if out[model] is None:
+            return None
+    return out
+
+
+def clean_span(item):
+    """speaker/start/end of a segment or piece. ValueError when malformed."""
+    if not isinstance(item, dict) or not isinstance(item.get("speaker"), str) or not item["speaker"] \
+            or not is_number(item.get("start")) or not is_number(item.get("end")):
+        raise ValueError("malformed voice analysis")
+    return {"speaker": item["speaker"], "start": item["start"], "end": item["end"]}
+
+
+def clean_analysis(data):
+    """The helper's JSON, checked. A piece with a bad vector is left out (less evidence); a bad
+    segment refuses the whole analysis, since it could hide someone talking over a line."""
+    if not isinstance(data, dict) or not isinstance(data.get("segments"), list) \
+            or not isinstance(data.get("pieces"), list):
+        raise ValueError("malformed voice analysis")
+    pieces = []
+    for p in data["pieces"]:
+        span, emb = clean_span(p), clean_embedding(p)
+        if emb and span["end"] > span["start"]:
+            pieces.append(dict(span, **emb))
+    return {"segments": [s for s in map(clean_span, data["segments"]) if s["end"] > s["start"]], "pieces": pieces}
+
+
+def mean_voice(items):
+    """Normalized mean embedding of `items` (pieces), or None."""
+    if not items:
+        return None
+    return clean_embedding({m: [sum(col) / len(items) for col in zip(*(i[m] for i in items))] for m in VOICE_DIMS})
+
+
+def spoken(items):
+    return sum(i["end"] - i["start"] for i in items)
+
+
+def by_speaker(spans):
+    out = {}
+    for s in spans:
+        out.setdefault(s["speaker"], []).append(s)
+    return out
+
+
+def similar(x, y, floor_a, floor_b):
+    return dot(x["a"], y["a"]) >= floor_a and dot(x["b"], y["b"]) >= floor_b
+
+
+def rank_people(vec, people, model):
+    """[(similarity to the person's best sample, name)], best first."""
+    return sorted(((max(dot(vec, s[model]) for s in p["samples"]), p["name"]) for p in people if p["samples"]),
+                  reverse=True)
+
+
+def piece_supports(piece, name, people):
+    """Does this piece, on its own, sound like `name` in both models? Being the closest person isn't
+    enough: when only one person is known, everyone's closest person is them."""
+    for model, floor in (("a", VOICE_PIECE_A), ("b", VOICE_PIECE_B)):
+        ranked = rank_people(piece[model], people, model)
+        if not ranked or ranked[0][1] != name or ranked[0][0] < floor:
+            return False
+    return True
+
+
+def rejected_names(voice, rejects):
+    """Keys of the names the user said this very voice doesn't have."""
+    return {name_key(r["name"]) for r in rejects if voice and similar(r, voice, VOICE_SAME, VOICE_SAME)}
+
+
+def without(people, keys):
+    return [p for p in people if name_key(p["name"]) not in keys]
+
+
+def identify_voice(own, people, rejects):
+    """The person behind one voice's pieces, or None when any check is in doubt."""
+    voice = mean_voice(own)
+    people = without(people, rejected_names(voice, rejects))  # else a wrong old sample would tie forever
+    if voice is None or len(own) < VOICE_MIN_PIECES or spoken(own) < VOICE_MIN_SECONDS:
+        return None
+    found = set()
+    for model, floor, margin in (("a", VOICE_MIN_A, VOICE_MARGIN_A), ("b", VOICE_MIN_B, VOICE_MARGIN_B)):
+        ranked = rank_people(voice[model], people, model)
+        if not ranked or ranked[0][0] < floor:
+            return None
+        score, name = ranked[0]
+        # A rejected voice that is close to this one, but not clearly the same, competes like another
+        # person would. By sound, because voice ids change from one analysis to the next.
+        rivals = [s for s, _ in ranked[1:2]]
+        rivals += [dot(voice[model], r[model]) for r in rejects if name_key(r["name"]) == name_key(name)]
+        if any(score - s < margin for s in rivals):
+            return None
+        found.add(name)
+    if len(found) != 1:
+        return None
+    name = found.pop()
+    agree = sum(piece_supports(p, name, people) for p in own)
+    return name if agree >= VOICE_AGREE * len(own) else None
+
+
+def identify(pieces, people, rejects):
+    """{speaker id: name}, only for the voices recognized with certainty."""
+    names = {speaker: identify_voice(own, people, rejects) for speaker, own in by_speaker(pieces).items()}
+    return {speaker: name for speaker, name in names.items() if name}
+
+
+def consistent_pieces(own):
+    """The pieces that sound like one same person, or [] when there is too little of it or the
+    voice is a mix. Starts from the piece most others resemble: a mean would sit between two people."""
+    seeds = own[::len(own) // 40 + 1]
+    core = max(([p for p in own if similar(p, seed, VOICE_PIECE_A, VOICE_PIECE_B)] for seed in seeds),
+               key=len, default=[])
+    if len(core) < max(VOICE_MIN_PIECES, VOICE_AGREE * len(own)) or spoken(core) < VOICE_MIN_SECONDS:
+        return []
+    return core
+
+
+def covered(start, end, spans):
+    """Seconds of [start, end] covered by at least one span."""
+    total, at = 0.0, start
+    for s in sorted(spans, key=lambda s: s["start"]):
+        lo, hi = max(at, s["start"]), min(end, s["end"])
+        if hi > lo:
+            total += hi - lo
+            at = hi
+    return total
+
+
+def label_segments(segs, analysis, names, offset, people):
+    """Copies of the text segments, with "name" where one recognized person clearly spoke all of it.
+    Segment times are absolute (wav time + offset)."""
+    rejects = analysis.get("rejects", [])
+    known = {speaker: without(people, rejected_names(mean_voice(own), rejects))  # as in identify_voice
+             for speaker, own in by_speaker(analysis["pieces"]).items() if speaker in names}
+    supports = {}  # piece index -> bool, computed once: a piece can touch several text segments
+    out = []
+    for seg in segs:
+        out.append(dict(seg))
+        start, end = seg["start"] - offset, seg["end"] - offset
+        if end <= start:
+            continue
+        near = [s for s in analysis["segments"] if s["start"] < end and s["end"] > start]
+        for name in {names[s["speaker"]] for s in near if s["speaker"] in names}:
+            own = [s for s in near if names.get(s["speaker"]) == name]
+            others = [s for s in near if names.get(s["speaker"]) != name]
+            if covered(start, end, own) < VOICE_COVER * (end - start) \
+                    or covered(start, end, others) > VOICE_OTHERS * (end - start):
+                continue
+            for i, p in enumerate(analysis["pieces"]):
+                if p["start"] < end and p["end"] > start and names.get(p["speaker"]) == name:
+                    if i not in supports:
+                        supports[i] = piece_supports(p, name, known[p["speaker"]])
+                    if not supports[i]:
+                        break
+            else:
+                out[-1]["name"] = name
+    return out
+
+
+def clean_name(text):
+    """A person's name that can't break a transcript line, the frontmatter or an Obsidian link."""
+    text = unicodedata.normalize("NFC", " ".join((text or "").split()))
+    text = "".join(c for c in text if c not in "[]#^|*_<>\\" and not unicodedata.category(c).startswith("C"))
+    return " ".join(text.split())[:VOICE_NAME_MAX].strip()
+
+
+def name_key(name):
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+# ---------------------------------------------------------------- voices: files and helper
+
+class VoicesError(Exception):
+    """A problem to show to the user."""
+
+
+class StaleScan(VoicesError):
+    """The voice ids come from an analysis that is no longer kept."""
+
+
+@contextlib.contextmanager
+def voices_lock():
+    """One lock for the people file and every recording's analysis. Held briefly, never while the helper runs."""
+    ensure_private_dir(VOICES_LOCK.parent)
+    with open_private(VOICES_LOCK, os.O_WRONLY | os.O_CREAT) as f:
+        deadline = time.time() + VOICE_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise VoicesError("Voices are busy, try again.")
+                time.sleep(0.05)
+        yield  # closing the file releases the lock
+
+
+def voices_available():
+    return VOICES_BIN.exists() and VOICES_MODELS.is_dir()
+
+
+def load_people():
+    """(people, damaged). Unreadable entries are left out and reported as damaged."""
+    try:
+        data = json.loads(VOICES.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [], False
+    except (ValueError, RecursionError):
+        return [], True
+    if isinstance(data, dict) and is_number(data.get("version")) and data["version"] > 1:
+        raise VoicesError(f"{VOICES} was written by a newer version of meet.")
+    if not isinstance(data, dict) or not isinstance(data.get("people"), list):
+        return [], True
+    people, damaged = [], False
+    for p in data["people"]:
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not isinstance(p.get("samples"), list) \
+                or not clean_name(p["name"]):
+            damaged = True
+            continue
+        samples = []
+        for s in p["samples"]:
+            emb = clean_embedding(s)
+            if emb is None:
+                damaged = True
+                continue
+            samples.append({"id": str(s.get("id", "")), "at": str(s.get("at", "")),
+                            "recording": str(s.get("recording", "")),
+                            "seconds": s["seconds"] if is_number(s.get("seconds")) else 0.0, **emb})
+        people.append({"name": clean_name(p["name"]), "samples": samples})
+    return people, damaged
+
+
+def known_people():
+    """People for reading only, by name. Never raises: `meet status` depends on it."""
+    try:
+        return sorted(load_people()[0], key=lambda p: name_key(p["name"]))
+    except (OSError, VoicesError):
+        return []
+
+
+def save_people(people, damaged):
+    """Call with the lock held. A damaged file is kept aside, never just overwritten."""
+    if damaged:
+        aside = VOICES.with_name(f"voices.damaged-{dt.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}.json")
+        os.replace(VOICES, aside)
+        chmod_nosymlink(aside, 0o600)
+        log(f"voices: the people file was damaged; kept as {aside}")
+        print(f"Note: the voices file was damaged. The old one is kept as {aside}", file=sys.stderr)
+    write_json(VOICES, {"version": 1, "people": people}, indent=None)
+
+
+def load_analysis(rec_dir):
+    """The recording's saved analysis, or None if there is none (or it is unreadable).
+    "previous" holds the analyses it replaced, newest first."""
+    data = read_json(rec_dir / "voices.json")
+    try:
+        out = clean_analysis(data)
+        previous = [dict(clean_analysis(p), token=str(p["token"])) for p in data.get("previous", [])]
+    except (ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(data.get("token"), str) or not data["token"]:
+        return None
+    rejects = []
+    for r in data["rejects"] if isinstance(data.get("rejects"), list) else []:
+        emb = clean_embedding(r)
+        if emb and isinstance(r.get("name"), str):
+            rejects.append(dict(emb, name=r["name"]))
+    return dict(out, token=data["token"], final=data.get("final") is True, failed=data.get("failed") is True,
+                rejects=rejects, previous=previous)
+
+
+def save_analysis(rec_dir, analysis, final):
+    """Save a new analysis under a new token, keeping the rejections and the last few analyses.
+    A final one is never replaced, so a slow scan can't undo it. Returns what is saved."""
+    with voices_lock():
+        saved = load_analysis(rec_dir)
+        if saved and saved["final"]:
+            return saved
+        new = dict(analysis, token=secrets.token_hex(8), final=final, failed=False, rejects=[], previous=[])
+        if saved:
+            old = {k: saved[k] for k in ("token", "segments", "pieces")}
+            new.update(rejects=saved["rejects"], previous=([old] + saved["previous"])[:VOICE_KEEP - 1],
+                       failed=saved["failed"] and not final)
+        write_json(rec_dir / "voices.json", new, indent=None)
+        return new
+
+
+def mark_failed(rec_dir):
+    """The final analysis failed: note it, so whoever waits for it stops. The last scan stays usable."""
+    with voices_lock():
+        saved = load_analysis(rec_dir) or {"segments": [], "pieces": [], "token": secrets.token_hex(8), "final": False}
+        if not saved["final"]:
+            write_json(rec_dir / "voices.json", dict(saved, failed=True), indent=None)
+
+
+def voices_limit(seconds):
+    """Whole seconds the helper may take for this much audio."""
+    return math.ceil(min(VOICE_TIMEOUT + VOICE_TIMEOUT_RATE * seconds, VOICE_TIMEOUT_MAX))
+
+
+def run_voices_helper(wav, last=None):
+    """Analyze a WAV with bin/meet-voices. VoicesError on a crash, timeout or unusable output."""
+    cmd = [str(VOICES_BIN), "--analyze", str(wav), "--models", str(VOICES_MODELS)]
+    seconds = wav_seconds(wav)
+    if last:
+        cmd += ["--last", f"{last:g}"]
+        seconds = min(seconds, last)
+        cmd = ["/usr/sbin/taskpolicy", "-c", "utility"] + cmd  # mid-call: the meeting app and recorder come first
+    limit = voices_limit(seconds)
+    cmd += ["--timeout", str(limit)]  # so it also ends by itself if this process is killed
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise VoicesError(f"Voice analysis took more than {limit}s.")
+    except OSError as e:
+        raise VoicesError(f"Voice analysis can't run: {e.strerror}")
+    if p.returncode != 0:
+        detail = " ".join(p.stderr.decode("utf-8", "replace").split())[-300:]
+        raise VoicesError(f"Voice analysis failed (exit {p.returncode}): {detail}")
+    try:
+        return clean_analysis(json.loads(p.stdout))
+    except (ValueError, RecursionError):
+        raise VoicesError("Voice analysis gave unusable output.")
+
+
+def analyze_final(rec_dir):
+    """Analyze the whole system track of a stopped recording. Never raises: without it, no names."""
+    try:
+        if not voices_available():
+            return
+        saved = load_analysis(rec_dir)
+        if saved and saved["final"]:
+            return  # a retry, or `meet voices scan` got there first
+        wav, t0 = rec_dir / "system.wav", time.time()
+        analysis = {"segments": [], "pieces": []}
+        if wav_seconds(wav) >= 0.5:
+            repair_wav(wav)
+            analysis = run_voices_helper(wav)
+        save_analysis(rec_dir, analysis, final=True)
+        log(f"{rec_dir.name}: analyzed voices in {time.time() - t0:.1f}s "
+            f"({len(by_speaker(analysis['segments']))} voices, {len(analysis['pieces'])} pieces)")
+    except Exception as e:
+        log(f"{rec_dir.name}: no voice analysis: {type(e).__name__}: {e}")
+        try:
+            mark_failed(rec_dir)
+        except Exception as e:
+            log(f"{rec_dir.name}: couldn't note it: {type(e).__name__}: {e}")
+
+
+def name_segments(rec_dir, segs, offset):
+    """Name the "Them" segments of recognized people. Never raises: on any problem, `segs` as they were."""
+    try:
+        analysis = load_analysis(rec_dir)
+        if not analysis or not analysis["final"]:
+            return segs
+        people, damaged = load_people()
+        if damaged:
+            log("voices: the people file is damaged; using what is readable")
+        names = identify(analysis["pieces"], people, analysis["rejects"])
+        them = [s for s in segs if s["speaker"] == "Them"]
+        out = [s for s in segs if s["speaker"] != "Them"] + label_segments(them, analysis, names, offset, people)
+        log(f"{rec_dir.name}: recognized {len(names)} voice(s), named {sum('name' in s for s in out)} "
+            f"of {len(them)} segments")
+        return out
+    except Exception as e:
+        log(f"{rec_dir.name}: no names: {type(e).__name__}: {e}")
+        return segs
+
+
+def remove_recording(rec_dir):
+    """Delete a finished recording. Under the lock, so a scan can't add a file halfway through."""
+    try:
+        with voices_lock():
+            shutil.rmtree(rec_dir)
+    except (VoicesError, OSError):
+        if rec_dir.exists():
+            shutil.rmtree(rec_dir)
+
+
+def scan_voices(rec_dir, last=None):
+    """The saved analysis to show for a recording, running the helper when needed. None = nothing yet."""
+    info = read_json(rec_dir / "info.json", {})
+    recording = info.get("status") == "recording"
+    if not recording:
+        saved = load_analysis(rec_dir)
+        if (saved and saved["final"]) or busy_elsewhere(info):  # busy: the worker runs the final analysis
+            return saved
+    wav = rec_dir / "system.wav"
+    if wav_seconds(wav) < 0.5:
+        return None
+    if recording:
+        last = last or VOICE_SCAN_LAST
+    else:
+        repair_wav(wav)
+    return save_analysis(rec_dir, run_voices_helper(wav, last), final=not recording and not last)
+
+
+def voices_view(rec_dir, saved, people):
+    """What `meet voices scan --json` prints for a saved analysis. "final" = no better one is coming."""
+    view = {"available": True, "token": saved["token"] if saved else "", "recording": rec_dir.name,
+            "final": bool(saved and (saved["final"] or saved["failed"])), "voices": []}
+    if not saved:
+        return view
+    names = identify(saved["pieces"], people, saved["rejects"])
+    pieces, segments = by_speaker(saved["pieces"]), by_speaker(saved["segments"])
+    for speaker in dict.fromkeys(list(segments) + list(pieces)):
+        spans = segments.get(speaker) or pieces[speaker]
+        core = consistent_pieces(pieces.get(speaker, []))
+        clip = max(core or pieces.get(speaker) or spans, key=lambda s: (min(8.0, s["end"] - s["start"]), s["end"]))
+        view["voices"].append({
+            "id": speaker, "name": names.get(speaker),
+            "state": "recognized" if speaker in names else "new" if core else "listening",
+            "seconds": round(spoken(spans), 1), "last_end": round(max(s["end"] for s in spans), 2),
+            "clip": {"file": str(rec_dir / "system.wav"), "start": round(clip["start"], 2),
+                     "end": round(min(clip["end"], clip["start"] + 8.0), 2)},
+        })
+    view["voices"].sort(key=lambda v: -v["seconds"])
+    return view
+
+
+def saved_voice(rec_dir, voice_id, token):
+    """(saved analysis, the voice's pieces) for a voice the user saw. Call with the lock held.
+    Voice ids change between scans, so the id is looked up only in the analysis with that token."""
+    saved = load_analysis(rec_dir)
+    seen = next((a for a in [saved] + saved["previous"] if a["token"] == token), None) if saved else None
+    if not seen:
+        raise StaleScan("The list of voices has changed. Look at it again and retry.")
+    own = by_speaker(seen["pieces"]).get(voice_id, [])
+    if not own and all(s["speaker"] != voice_id for s in seen["segments"]):
+        raise VoicesError(f"No voice {voice_id} in this recording.")
+    return saved, own
+
+
+def drop_samples(people, voice, names, recording=None):
+    """`people` without the samples of `voice` under `names` (keys), all or only those from one recording:
+    it turned out not to be them. Someone left with no samples was only there by mistake, and goes too."""
+    out = []
+    for p in people:
+        kept = [s for s in p["samples"] if not (
+            name_key(p["name"]) in names and recording in (None, s["recording"])
+            and similar(s, voice, VOICE_SAME, VOICE_SAME))]
+        if kept or not p["samples"]:
+            out.append(dict(p, samples=kept))
+    return out
+
+
+def enroll_voice(rec_dir, voice_id, token, name):
+    """Add this voice as a sample of `name`. Returns the person."""
+    name = clean_name(name)
+    if not name:
+        raise VoicesError("Type a name first.")
+    with voices_lock():
+        saved, own = saved_voice(rec_dir, voice_id, token)
+        core = consistent_pieces(own)
+        voice = mean_voice(core)
+        if voice is None:
+            raise VoicesError("Not enough clear speech from this voice yet.")
+        people, damaged = load_people()
+        others = {name_key(p["name"]) for p in people} - {name_key(name)}
+        people = drop_samples(people, voice, others, rec_dir.name)
+        # Rejected as Arthur and now named Aline: whatever sample made it pass for Arthur is hers.
+        people = drop_samples(people, voice, others & rejected_names(voice, saved["rejects"]))
+        person = next((p for p in people if name_key(p["name"]) == name_key(name)), None)
+        if person is None:
+            person = {"name": name, "samples": []}
+            people.append(person)
+        person["samples"] = (person["samples"] + [{
+            "id": secrets.token_hex(6), "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "recording": rec_dir.name, "seconds": round(spoken(core), 1), **voice}])[-VOICE_SAMPLES:]
+        save_people(people, damaged)
+        rejects = [r for r in saved["rejects"] if not (
+            name_key(r["name"]) == name_key(name) and similar(r, voice, VOICE_SAME, VOICE_SAME))]
+        if len(rejects) < len(saved["rejects"]):  # the user changed their mind
+            write_json(rec_dir / "voices.json", dict(saved, rejects=rejects), indent=None)
+        return person
+
+
+def reject_voice(rec_dir, voice_id, token, name=None):
+    """The voice isn't `name` (default: who it is recognized as, else who it was saved as in this
+    recording): not given that name again in this recording. Returns the name."""
+    with voices_lock():
+        saved, own = saved_voice(rec_dir, voice_id, token)
+        people, damaged = load_people()
+        voice = mean_voice(own)
+        if voice is None:
+            raise VoicesError("Not enough clear speech from this voice yet.")
+        if name:
+            person = next((p for p in people if name_key(p["name"]) == name_key(clean_name(name))), None)
+            if person is None:
+                raise VoicesError(f"Nobody called {name} here.")
+            name = person["name"]
+        else:
+            name = identify_voice(own, people, saved["rejects"])
+        if not name:  # two people tie, e.g. right after a slip
+            _, name = max(((s["at"], p["name"]) for p in people for s in p["samples"]
+                           if s["recording"] == rec_dir.name and similar(s, voice, VOICE_SAME, VOICE_SAME)),
+                          default=("", None))
+        if not name:
+            raise VoicesError("This voice has no name to reject.")
+        write_json(rec_dir / "voices.json",
+                   dict(saved, rejects=saved["rejects"] + [dict(voice, name=name)]), indent=None)
+        kept = drop_samples(people, voice, {name_key(name)}, rec_dir.name)
+        if kept != people:
+            save_people(kept, damaged)
+        return name
+
+
+def forget_person(name):
+    """Delete a person and their samples. Returns the stored name."""
+    with voices_lock():
+        people, damaged = load_people()
+        gone = [p["name"] for p in people if name_key(p["name"]) == name_key(clean_name(name))]
+        if not gone:
+            raise VoicesError(f"Nobody called {name} here.")
+        save_people([p for p in people if p["name"] not in gone], damaged)
+        return gone[0]
+
+
 def process(rec_dir):
     """Transcribe a stopped recording, write markdown, clean up. Never raises.
 
@@ -720,9 +1296,11 @@ def process(rec_dir):
             ended = started + dt.timedelta(seconds=max(wav_seconds(rec_dir / "mic.wav"), wav_seconds(rec_dir / "system.wav")))
         tracks = cap.get("tracks", {})
 
+        analyze_final(rec_dir)  # before whisper, so the app can offer names in the tags step
         mic_offset = tracks.get("mic", {}).get("offset_sec", 0)
         me, me_lang = transcribe_track(cfg, rec_dir, "mic", mic_offset)
-        them, them_lang = transcribe_track(cfg, rec_dir, "system", tracks.get("system", {}).get("offset_sec", 0))
+        system_offset = tracks.get("system", {}).get("offset_sec", 0)
+        them, them_lang = transcribe_track(cfg, rec_dir, "system", system_offset)
         before = [m["text"] for m in me]
         me = drop_bleed(me, them, make_rms(rec_dir / "mic.wav", mic_offset))
         if before != [m["text"] for m in me]:
@@ -732,6 +1310,7 @@ def process(rec_dir):
         if read_json(rec_dir / "info.json", {}).get("awaiting_tags"):
             wait_for_tags(rec_dir)
         info = read_json(rec_dir / "info.json", info)  # tags may have been added meanwhile
+        segs = name_segments(rec_dir, segs, system_offset)  # after the wait: names may have been added too
 
         whisper_langs = [them_lang if them else None, me_lang if me else None]
         md = render_markdown(info, started, ended, segs, detect_languages(segs, whisper_langs))
@@ -742,7 +1321,7 @@ def process(rec_dir):
         if info.get("keep_audio") or truthy(cfg["MEET_KEEP_AUDIO"]):
             update_info(rec_dir, status="done", transcript=str(path), worker_pid=None)
         else:
-            shutil.rmtree(rec_dir)
+            remove_recording(rec_dir)
         notify(APP_TITLE, f"✅ Transcript ready: {info.get('title') or info.get('name') or info['initiative']}")
         return path
     except Exception as e:
@@ -980,12 +1559,9 @@ def cmd_restart_audio(args):
     print("🔄 Restarting system audio capture. The recording continues.")
 
 
-def cmd_stop(args):
-    cur = read_json(CURRENT)
-    if not cur:
-        fail("Not recording.")
+def stop_recorder(cur):
+    """End the recorder of `cur` (current.json) and clear that file. Returns its folder, or fails if there is none."""
     pid = cur.get("pid")
-    stopped_at = dt.datetime.now().astimezone()
     if pid_alive(pid) and not is_our_recorder(pid):
         log(f"{cur.get('id')}: not stopping pid {pid}; it is not meet-capture")
         pid = None
@@ -1006,6 +1582,44 @@ def cmd_stop(args):
     rec_dir = resolve_recording(cur.get("dir", ""))
     if rec_dir is None or not rec_dir.exists():
         fail(f"Recording folder is missing or outside {RECORDINGS}.")
+    return rec_dir
+
+
+def cmd_cancel(args):
+    """Stop without a transcript and delete the audio. There is no way back, so a terminal asks first and
+    anything else needs --yes. With an id, only that recording: the app asked about that one."""
+    cur = read_json(CURRENT)
+    if not cur:
+        fail("Not recording.")
+    if args.id is not None and args.id != cur.get("id"):  # "" too: an unset variable in a script
+        fail("That recording isn't running anymore. Nothing was deleted.")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            fail("This deletes the recording. Pass --yes to confirm.")
+        try:
+            answer = ask(f"Delete '{cur['initiative']}' without a transcript? This can't be undone. [y/N] ")
+        except KeyboardInterrupt:
+            answer = ""
+        if answer.lower() not in ("y", "yes"):
+            print("Still recording.")
+            return
+        if (read_json(CURRENT) or {}).get("id") != cur["id"]:  # stopped elsewhere while this asked
+            fail("That recording isn't running anymore. Nothing was deleted.")
+    rec_dir = stop_recorder(cur)
+    try:
+        remove_recording(rec_dir)
+    except OSError as e:
+        fail(f"Stopped, but the audio couldn't be deleted: {e}. It is in {rec_dir}.")
+    log(f"{cur['id']}: canceled, audio deleted")
+    print(f"🗑  Canceled '{cur['initiative']}'. Nothing was saved.")
+
+
+def cmd_stop(args):
+    cur = read_json(CURRENT)
+    if not cur:
+        fail("Not recording.")
+    stopped_at = dt.datetime.now().astimezone()
+    rec_dir = stop_recorder(cur)
     started = parse_time(cur["started_at"])
     update_info(rec_dir, status="stopped", stopper_pid=os.getpid(), stopped_at=stopped_at.isoformat(timespec="seconds"))
     print(f"⏹  Stopped '{cur['initiative']}' after {hms((stopped_at - started).total_seconds())}.")
@@ -1051,7 +1665,8 @@ def status_data():
                      "state": st, "error": info.get("error"), "stopped_at": info.get("stopped_at"),
                      "awaiting_tags": bool(info.get("awaiting_tags")) and st in ("transcribing", "awaiting-tags")})
     recent = list(reversed(read_json(HISTORY, [])))[:5]
-    return {"recording": rec, "jobs": jobs, "recent": recent, "inbox": cfg["MEET_INBOX"], "known_tags": known_tags()}
+    return {"recording": rec, "jobs": jobs, "recent": recent, "inbox": cfg["MEET_INBOX"], "known_tags": known_tags(),
+            "voices": {"available": voices_available(), "people": [p["name"] for p in known_people()]}}
 
 
 MIC_USING = re.compile(r'mic: using "(.*)"\s*$', re.M)
@@ -1285,6 +1900,103 @@ def cmd_retry(args):
     run_processing(rec_dir, args.wait)
 
 
+def voices_recording(rec_id):
+    """Recording directory for a `meet voices` command: the given id, else the one being recorded,
+    else the latest one waiting for tags. None if there is none."""
+    if rec_id is not None:
+        rec_dir = recording_from_id(rec_id)
+        if rec_dir is None:
+            fail(f"Invalid recording id: {rec_id}")
+        return rec_dir
+    cur = read_json(CURRENT)
+    if cur:
+        return resolve_recording(cur.get("dir", ""))
+    waiting = [d for d in recording_dirs() if read_json(d / "info.json", {}).get("awaiting_tags")]
+    return waiting[-1] if waiting else None
+
+
+def scan_data(rec_id, last=None):
+    """`meet voices scan --json`. A problem is an answer here ("available": false), not a failure."""
+    rec_dir = voices_recording(rec_id)
+    if not voices_available():
+        return {"available": False, "reason": "Voice recognition isn't installed. Run install.sh to add it."}
+    if rec_dir is None:
+        return {"available": False, "reason": "Not recording."}
+    if not (rec_dir / "info.json").exists():
+        return {"available": False, "reason": "That recording is gone (its transcript may already be written)."}
+    try:
+        return voices_view(rec_dir, scan_voices(rec_dir, last), load_people()[0])
+    except VoicesError as e:
+        reason = str(e)
+    except OSError as e:
+        reason = f"Couldn't analyze the recording: {e.strerror}"
+    log(f"{rec_dir.name}: voice scan: {reason}")
+    return {"available": False, "reason": reason}
+
+
+def print_scan(data):
+    if not data["available"]:
+        print(data["reason"])
+        return
+    for v in data["voices"]:
+        print(f"{v['id']}  {v['name'] or '(' + v['state'] + ')'}  {hms(v['seconds'])} of speech, "
+              f"e.g. at {hms(v['clip']['start'])}")
+    print(f"token: {data['token']}" if data["voices"] else "No voices yet.")
+
+
+def change_voices(args):
+    """`meet voices name | reject | forget` -> (data for --json, text)."""
+    if args.voices_cmd == "forget":
+        name = forget_person(args.name)
+        return {"name": name}, f"Forgot {name}."
+    rec_dir = voices_recording(args.recording)
+    if rec_dir is None or not rec_dir.exists():
+        raise VoicesError("That recording is gone." if args.recording else "Not recording.")
+    if args.voices_cmd == "reject":
+        name = reject_voice(rec_dir, args.voice, args.token, args.name)
+        return {"name": name}, f"Not {name} in this recording."
+    person = enroll_voice(rec_dir, args.voice, args.token, args.name)
+    n = len(person["samples"])
+    return {"name": person["name"], "samples": n}, f"Voice saved for {person['name']} ({n} sample(s))."
+
+
+def list_voices():
+    """`meet voices` -> (data for --json, text)."""
+    people, damaged = load_people()
+    if damaged:
+        print(f"Warning: {VOICES} is damaged; showing what is readable.", file=sys.stderr)
+    rows = [{"name": p["name"], "samples": len(p["samples"]), "last": max((s["at"] for s in p["samples"]), default="")}
+            for p in sorted(people, key=lambda p: name_key(p["name"]))]
+    text = "\n".join(f"{r['name']}: {r['samples']} sample(s), last {r['last'][:10] or 'never'}" for r in rows)
+    return {"available": voices_available(), "people": rows}, text or "No voices saved yet."
+
+
+def cmd_voices(args):
+    if args.voices_cmd == "scan":
+        data = scan_data(args.id, args.last)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            print_scan(data)
+        return
+    try:
+        data, text = change_voices(args) if args.voices_cmd else list_voices()
+    except StaleScan as e:
+        fail(str(e), VOICE_STALE_EXIT)
+    except VoicesError as e:
+        fail(str(e))
+    except OSError as e:
+        fail(f"Couldn't read or save the voices: {e}")
+    print(json.dumps(data, ensure_ascii=False) if args.json else text)
+
+
+def positive_seconds(text):
+    value = float(text)
+    if not 0 < value < math.inf:
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return value
+
+
 def main():
     # The recorder is a child of `meet start` and inherits this, so mic.wav and
     # system.wav are created mode 0600 on top of the 0700 recordings directory.
@@ -1301,6 +2013,9 @@ def main():
                    help="don't ask now; the transcript waits (up to 10 min) for `meet tag`")
     s.add_argument("--keep-audio", action="store_true")
     s.add_argument("--wait", action="store_true", help="transcribe in the foreground")
+    s = sub.add_parser("cancel", help="stop recording and delete it, without a transcript")
+    s.add_argument("id", nargs="?", help="only if this is the recording running")
+    s.add_argument("--yes", action="store_true", help="don't ask")
     s = sub.add_parser("tag", help="set tags for a recording stopped with --tags-later")
     s.add_argument("id", nargs="?", help="recording id (default: the latest one waiting)")
     s.add_argument("--tags", default="", help='comma or space separated; "" for none')
@@ -1318,6 +2033,26 @@ def main():
     s = sub.add_parser("retry", help="re-run transcription for a failed recording")
     s.add_argument("id", nargs="?")
     s.add_argument("--wait", action="store_true")
+    s = sub.add_parser("voices", help="people recognized by voice: list, scan, name, reject, forget")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    vsub = s.add_subparsers(dest="voices_cmd")
+    v = vsub.add_parser("scan", help="who is speaking in a recording (default: the current one)")
+    v.add_argument("id", nargs="?", help="recording id")
+    v.add_argument("--last", type=positive_seconds, metavar="S",
+                   help=f"only the last S seconds (default {VOICE_SCAN_LAST:g} while recording)")
+    v.add_argument("--json", action="store_true")
+    for cmd, text in (("name", "save a voice from a scan as a person"),
+                      ("reject", "this voice isn't who it was recognized as (this recording only)")):
+        v = vsub.add_parser(cmd, help=text)
+        v.add_argument("voice", help="voice id from the scan, e.g. S1")
+        v.add_argument("--token", required=True, help="token of that scan")
+        v.add_argument("--name", required=cmd == "name",
+                       help="the person" if cmd == "name" else "the name shown (default: who it is recognized as)")
+        v.add_argument("--recording", metavar="ID", help="recording id (default: the current one)")
+        v.add_argument("--json", action="store_true")
+    v = vsub.add_parser("forget", help="delete a person and their voice samples")
+    v.add_argument("name")
+    v.add_argument("--json", action="store_true")
     s = sub.add_parser("_process")
     s.add_argument("dir")
     args = p.parse_args()
@@ -1325,9 +2060,9 @@ def main():
     if args.cmd == "_process":
         process(Path(args.dir))
     else:
-        {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "retry": cmd_retry,
+        {"start": cmd_start, "stop": cmd_stop, "cancel": cmd_cancel, "status": cmd_status, "retry": cmd_retry,
          "doctor": cmd_doctor, "config": cmd_config, "tag": cmd_tag, "inputs": cmd_inputs,
-         "restart-audio": cmd_restart_audio}[args.cmd](args)
+         "restart-audio": cmd_restart_audio, "voices": cmd_voices}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -9,17 +9,28 @@ SourceFileLoader + spec_from_loader. Run from the repo root:
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import json
 import os
+import random
+import re
+import shutil
+import stat
 import struct
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
+import unittest.mock
 import wave
 from pathlib import Path
 
 
+MEET = Path(__file__).resolve().parent.parent / "meet"
+
+
 def load_meet():
-    path = str(Path(__file__).resolve().parent.parent / "meet")
-    loader = importlib.machinery.SourceFileLoader("meet", path)
+    loader = importlib.machinery.SourceFileLoader("meet", str(MEET))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader("meet", loader))
     loader.exec_module(module)
     return module
@@ -662,6 +673,773 @@ class RestartAudioTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertFalse(meet.request_restart(tmp, wait=0.2))
             self.assertFalse((Path(tmp) / meet.RESTART_FILE).exists())
+
+
+# ---------------------------------------------------------------- voices
+
+LINE = re.compile(r"^\*\*(Me|Them):\*\*\s*(.*)$")  # what the user's downstream routine accepts
+
+
+def voice(seed):
+    """A made-up person's voice: random directions, so any two people are nearly orthogonal."""
+    rng = random.Random(seed)
+    return {m: [rng.gauss(0, 1) for _ in range(n)] for m, n in meet.VOICE_DIMS.items()}
+
+
+def blend(x, y, share):
+    """`share` of y in x."""
+    return {m: [(1 - share) * p + share * q for p, q in zip(x[m], y[m])] for m in x}
+
+
+def emb(v, noise=0.3, seed=0):
+    rng = random.Random(seed)
+    return meet.clean_embedding({m: [x + rng.gauss(0, noise) for x in v[m]] for m in v})
+
+
+def piece(v, start, speaker="S1", length=4.0, noise=0.3):
+    return dict(emb(v, noise, start), speaker=speaker, start=float(start), end=start + length)
+
+
+def pieces(v, n=5, speaker="S1", at=0):
+    return [piece(v, at + 5 * i, speaker) for i in range(n)]
+
+
+def person(name, *voices):
+    return {"name": name, "samples": [dict(emb(v, 0.1, 99), id="x", at="2026-12-01T10:00:00+00:00",
+                                           recording="old", seconds=20.0) for v in voices]}
+
+
+def spans_of(ps):
+    return [{k: p[k] for k in ("speaker", "start", "end")} for p in ps]
+
+
+def analysis_of(ps):
+    return {"seconds": 100.0, "segments": spans_of(ps), "pieces": ps}
+
+
+ARTHUR, ALINE, BRUNO = voice("arthur"), voice("aline"), voice("bruno")
+
+
+class IdentifyTests(unittest.TestCase):
+    people = [person("Arthur", ARTHUR), person("Aline", ALINE)]
+
+    def test_known_voices_get_their_names_and_a_stranger_none(self):
+        ps = pieces(ARTHUR) + pieces(ALINE, speaker="S2", at=100) + pieces(BRUNO, speaker="S3", at=200)
+        self.assertEqual(meet.identify(ps, self.people, []), {"S1": "Arthur", "S2": "Aline"})
+        self.assertEqual(meet.identify(ps, [], []), {})
+        self.assertEqual(meet.identify([], self.people, []), {})
+        self.assertEqual(meet.identify(ps, [{"name": "Empty", "samples": []}], []), {})
+
+    def test_best_sample_counts(self):
+        both = [person("Arthur", BRUNO, ARTHUR)]
+        self.assertEqual(meet.identify(pieces(ARTHUR), both, []), {"S1": "Arthur"})
+
+    def test_two_people_close_to_one_voice(self):
+        close = [person("Arthur", blend(ARTHUR, ALINE, 0.02)), person("Twin", blend(ARTHUR, BRUNO, 0.02))]
+        self.assertEqual(meet.identify(pieces(ARTHUR), close[:1], []), {"S1": "Arthur"})
+        self.assertEqual(meet.identify(pieces(ARTHUR), close, []), {})
+
+    def test_models_disagree(self):
+        mixed = {"a": ARTHUR["a"], "b": ALINE["b"]}
+        self.assertEqual(meet.identify(pieces(mixed), self.people, []), {})
+        # Only one person known: b must recognize them too.
+        self.assertEqual(meet.identify(pieces(mixed), self.people[:1], []), {})
+
+    def test_too_little_speech(self):
+        self.assertEqual(meet.identify(pieces(ARTHUR, 2), self.people, []), {})  # 2 pieces
+        short = [piece(ARTHUR, 5 * i, length=2.0) for i in range(4)]             # 8 s
+        self.assertEqual(meet.identify(short, self.people, []), {})
+        long = [piece(ARTHUR, 10 * i, length=8.0) for i in range(2)]             # 16 s in 2 pieces
+        self.assertEqual(meet.identify(long, self.people, []), {})
+
+    def test_voice_with_mixed_pieces(self):
+        mix = pieces(ARTHUR, 6) + pieces(ALINE, 4, at=100)
+        self.assertEqual(meet.identify(mix, self.people, []), {})
+        # The same with only Arthur known: the stranger's pieces are closest to him, but not close.
+        mix = pieces(ARTHUR, 6) + pieces(BRUNO, 4, at=100)
+        whole = meet.mean_voice(mix)
+        self.assertGreater(meet.dot(whole["a"], self.people[0]["samples"][0]["a"]), meet.VOICE_MIN_A)
+        self.assertEqual(meet.identify(mix, self.people[:1], []), {})
+
+    def test_rejected_voice_is_matched_by_sound(self):
+        lookalike = blend(ARTHUR, BRUNO, 0.45)  # ~0.77 similar: more than any two real people measured
+        self.assertEqual(meet.identify(pieces(lookalike), self.people, []), {"S1": "Arthur"})
+        rejects = [dict(meet.mean_voice(pieces(lookalike)), name="arthur")]
+        ps = pieces(lookalike, speaker="S7", at=300) + pieces(ARTHUR, speaker="S1", at=400)
+        self.assertEqual(meet.identify(ps, self.people, rejects), {"S1": "Arthur"})  # the real one keeps his name
+        self.assertEqual(meet.identify(pieces(ALINE), self.people, rejects), {"S1": "Aline"})
+
+    def test_consistent_pieces(self):
+        self.assertEqual(len(meet.consistent_pieces(pieces(ARTHUR, 6))), 6)
+        self.assertEqual(len(meet.consistent_pieces(pieces(ARTHUR, 6) + pieces(ALINE, 1, at=90))), 6)
+        self.assertEqual(meet.consistent_pieces(pieces(ARTHUR, 6) + pieces(ALINE, 6, at=90)), [])
+        self.assertEqual(meet.consistent_pieces(pieces(ARTHUR, 2)), [])
+        self.assertEqual(meet.consistent_pieces([]), [])
+
+
+class CleanAnalysisTests(unittest.TestCase):
+    def test_malformed_vectors_are_left_out(self):
+        good = piece(ARTHUR, 0)
+        bad = [dict(good, a=good["a"][:-1]), dict(good, a=[float("nan")] + good["a"][1:]),
+               dict(good, b=[float("inf")] + good["b"][1:]), dict(good, a=[0.0] * 256), dict(good, b=None),
+               dict(good, a=["1"] + good["a"][1:]), dict(good, a=[True] + good["a"][1:]),
+               dict(good, a=[10 ** 400] + good["a"][1:]), {k: v for k, v in good.items() if k != "b"}]
+        out = meet.clean_analysis({"segments": [], "pieces": bad + [good]})
+        self.assertEqual(len(out["pieces"]), 1)
+        self.assertAlmostEqual(meet.dot(out["pieces"][0]["a"], out["pieces"][0]["a"]), 1, places=4)
+
+    def test_malformed_shape_refuses_everything(self):
+        for bad in (None, [], {}, {"segments": []}, {"segments": {}, "pieces": []},
+                    {"segments": [{"speaker": "S1", "start": 0}], "pieces": []},
+                    {"segments": [{"speaker": 1, "start": 0, "end": 1}], "pieces": []},
+                    {"segments": [{"speaker": "S1", "start": float("nan"), "end": 1}], "pieces": []},
+                    {"segments": [], "pieces": ["x"]}):
+            with self.assertRaises(ValueError):
+                meet.clean_analysis(bad)
+
+
+class LabelTests(unittest.TestCase):
+    people = [person("Arthur", ARTHUR), person("Aline", ALINE)]
+    names = {"S1": "Arthur", "S2": "Aline"}
+
+    def label(self, spans, start=10.0, end=20.0, ps=(), offset=0.0, names=None):
+        analysis = {"segments": [{"speaker": s, "start": a, "end": b} for s, a, b in spans], "pieces": list(ps)}
+        out = meet.label_segments([seg("oi", start, end, "Them")], analysis, names or self.names, offset, self.people)
+        return out[0].get("name")
+
+    def test_coverage(self):
+        self.assertEqual(self.label([("S1", 10, 20)]), "Arthur")
+        self.assertEqual(self.label([("S1", 9, 16.1)]), "Arthur")
+        self.assertIsNone(self.label([("S1", 10, 15.5)]))
+        self.assertIsNone(self.label([("S1", 10, 13), ("S1", 10, 13), ("S1", 11, 13)]))  # not counted twice
+        self.assertIsNone(self.label([]))
+        self.assertIsNone(self.label([("S1", 10, 20)], end=10.0))
+
+    def test_segment_spanning_two_speakers(self):
+        self.assertIsNone(self.label([("S1", 10, 18), ("S2", 18, 20)]))
+        self.assertIsNone(self.label([("S1", 10, 20), ("S9", 12, 14)]))  # a stranger talking over
+        self.assertIsNone(self.label([("S1", 10, 20), ("S8", 12, 13), ("S9", 14, 15)]))  # others add up
+        self.assertEqual(self.label([("S1", 10, 19), ("S2", 19, 20)]), "Arthur")
+
+    def test_one_person_split_in_two_voices(self):
+        names = {"S1": "Arthur", "S4": "Arthur"}
+        self.assertEqual(self.label([("S1", 10, 15), ("S4", 15, 20)], names=names), "Arthur")
+
+    def test_contradicting_piece(self):
+        self.assertEqual(self.label([("S1", 10, 20)], ps=[piece(ARTHUR, 12)]), "Arthur")
+        self.assertIsNone(self.label([("S1", 10, 20)], ps=[piece(ARTHUR, 11), piece(ALINE, 15)]))
+        self.assertIsNone(self.label([("S1", 10, 20)], ps=[piece(BRUNO, 12)]))
+        self.assertEqual(self.label([("S1", 10, 20)], ps=[piece(ALINE, 30)]), "Arthur")  # elsewhere
+
+    def test_offset(self):
+        self.assertEqual(self.label([("S1", 10, 20)], start=12.5, end=22.5, offset=2.5), "Arthur")
+        self.assertIsNone(self.label([("S1", 10, 20)], start=17.0, end=27.0))
+
+    def test_segment_without_length(self):
+        for end in (10.0, 9.0):
+            self.assertIsNone(self.label([("S1", 5, 20)], start=10.0, end=end))
+
+    def test_contradiction_ignores_a_person_rejected_for_the_voice(self):
+        ps = pieces(ALINE, 5, "S1", at=10)
+        people = [person("Arthur", ALINE), person("Aline", ALINE)]  # one voice saved under two names
+        analysis = dict(analysis_of(ps), rejects=[dict(meet.mean_voice(ps), name="Arthur")])
+        names = meet.identify(ps, people, analysis["rejects"])
+        self.assertEqual(names, {"S1": "Aline"})
+        out = meet.label_segments([seg("oi", 10, 14, "Them")], analysis, names, 0, people)
+        self.assertEqual(out[0].get("name"), "Aline")
+
+    def test_input_is_not_changed(self):
+        segs = [seg("oi", 0, 1, "Them")]
+        meet.label_segments(segs, {"segments": [{"speaker": "S1", "start": 0, "end": 1}], "pieces": []},
+                            self.names, 0, self.people)
+        self.assertNotIn("name", segs[0])
+
+
+class VoiceMarkdownTests(unittest.TestCase):
+    def test_different_people_are_not_joined(self):
+        def them(text, start, name=None):
+            return dict(seg(text, start, start + 1, "Them"), **({"name": name} if name else {}))
+        body = meet.build_body([them("a", 0, "Arthur"), them("b", 1, "Arthur"), them("c", 2, "Aline"), them("d", 3),
+                                them("e", 4), seg("f", 5, 6)])
+        lines = [l for l in body.splitlines() if l and not l.startswith("**[")]
+        self.assertEqual(lines, ["**Them:** [Arthur] a b", "**Them:** [Aline] c", "**Them:** d e", "**Me:** f"])
+        self.assertTrue(all(LINE.match(l) for l in lines))
+
+    def test_speakers_only_when_someone_was_named(self):
+        when = dt.datetime(2026, 12, 1, 10, 0)
+        info = {"initiative": "x", "name": "X"}
+        segs = [dict(seg("b", 5, 6, "Them"), name="Aline"), dict(seg("a", 0, 1, "Them"), name='Ar"thur')]
+        self.assertIn('\nspeakers: ["Ar\\"thur", "Aline"]\n', meet.render_markdown(info, when, when, segs, []))
+        self.assertNotIn("speakers", meet.render_markdown(info, when, when, [seg("a", speaker="Them")], []))
+
+    def test_clean_name(self):
+        for raw, want in (("  Arthur   Silva ", "Arthur Silva"), ("[Ar]thur #1^|*_<>\\", "Arthur 1"),
+                          ("Ana\nMaria", "Ana Maria"), ("Jose\u0301", "José"), ("A\u202eb\x00", "Ab"),
+                          ("**", ""), (None, ""), ("x" * 80, "x" * 60), ("x" * 59 + " y", "x" * 59)):
+            self.assertEqual(meet.clean_name(raw), want)
+
+
+FAKE_HELPER = """#!/bin/sh
+# Stands in for bin/meet-voices: logs its arguments, then does what mode.sh says.
+here=$(dirname "$0")
+echo "$@" >> "$here/calls"
+. "$here/mode.sh"
+"""
+FAKE_WHISPER = """#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = -of ] && out=$2; shift; done
+cp "$(dirname "$0")/$(basename "$out").json" "$out.json"
+"""
+
+
+class VoicesCase(unittest.TestCase):
+    """A copy of `meet` with its own HOME, a fake helper, a fake whisper and a fake osascript."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin, self.home = self.tmp / "repo" / "bin", self.tmp / "home"
+        self.bin.mkdir(parents=True)
+        self.cli = self.tmp / "repo" / "meet"
+        shutil.copy(MEET, self.cli)
+        self.data = self.home / "Library" / "Application Support" / "meet"
+        self.models = self.data / "models" / "voices"
+        self.models.mkdir(parents=True)
+        self.inbox = self.tmp / "inbox"
+        for name, text in (("meet-voices", FAKE_HELPER), ("whisper-cli", FAKE_WHISPER),
+                           ("osascript", "#!/bin/sh\nexit 0\n")):
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
+        self.env = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "MEET_INBOX": str(self.inbox),
+                    "MEET_WHISPER": str(self.bin / "whisper-cli"), "MEET_MODEL": str(self.cli),
+                    "MEET_VAD_MODEL": str(self.cli), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        # The same module, in process, on the same directories.
+        self.m = load_meet()
+        self.m.ROOT, self.m.VOICES_BIN, self.m.VOICES_MODELS = self.cli.parent, self.bin / "meet-voices", self.models
+        self.m.DATA, self.m.RECORDINGS = self.data, self.data / "recordings"
+        self.m.CURRENT, self.m.HISTORY, self.m.TAGS = (self.data / f"{n}.json" for n in ("current", "history", "tags"))
+        self.m.VOICES, self.m.VOICES_LOCK = self.data / "voices.json", self.data / "voices.lock"
+        self.m.LOG = self.home / "Library" / "Logs" / "meet" / "meet.log"
+        self.m.CONFIG_FILE = self.home / ".config" / "meet" / "config"
+        self.m.FIXES_FILE = self.m.CONFIG_FILE.with_name("fixes")
+        self.m.notify = lambda *a: None
+        patch = unittest.mock.patch.dict(os.environ, self.env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.helper_says(analysis_of([]))
+
+    def helper(self, script):
+        (self.bin / "mode.sh").write_text(script)
+
+    def helper_says(self, obj):
+        (self.bin / "out.json").write_text(json.dumps(obj))
+        self.helper('echo "Core ML timings: 12 ms" >&2; cat "$here/out.json"')  # chatty even on success
+
+    def calls(self):
+        path = self.bin / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def recording(self, rec_id="2026-12-01_100000_x", status="recording", current=True, **info):
+        rec = self.m.ensure_private_dir(self.m.RECORDINGS / rec_id)
+        for track in ("mic", "system"):
+            (rec / f"{track}.wav").write_bytes(pcm_wav(b"\x10\x00" * 16000 * 60))
+        self.m.write_json(rec / "info.json", dict(
+            {"id": rec_id, "initiative": "x", "name": "X", "status": status,
+             "started_at": "2026-12-01T10:00:00+00:00"}, **info))
+        self.m.write_json(rec / "capture.json", {
+            "started_at": "2026-12-01T10:00:00+00:00", "ended_at": "2026-12-01T10:01:00+00:00",
+            "tracks": {"mic": {"offset_sec": 0.0}, "system": {"offset_sec": 2.0}}})
+        if current:
+            self.m.write_json(self.m.CURRENT, {"id": rec_id, "dir": str(rec), "pid": os.getpid(), "initiative": "x",
+                                               "started_at": "2026-12-01T10:00:00+00:00"})
+        return rec
+
+    def whisper_says(self, them, me=()):
+        for track, lines in (("system", them), ("mic", me)):
+            (self.bin / f"{track}.json").write_text(json.dumps({"result": {"language": "en"}, "transcription": [
+                {"text": t, "offsets": {"from": int(a * 1000), "to": int(b * 1000)}} for t, a, b in lines]}))
+
+    def run_cli(self, *args, code=0):
+        p = subprocess.run(["/usr/bin/python3", str(self.cli), *args], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(p.returncode, code, p.stderr)
+        return p
+
+    def run_json(self, *args):
+        return json.loads(self.run_cli(*args, "--json").stdout)
+
+    def people(self):
+        return {p["name"]: p["samples"] for p in self.m.load_people()[0]}
+
+    def set_people(self, *people):
+        self.m.write_json(self.m.VOICES, {"version": 1, "people": list(people)}, indent=None)
+
+    def mode(self, path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+
+class VoicesCliTests(VoicesCase):
+    def test_scan_enroll_recognize_list_forget(self):
+        rec = self.recording()
+        self.helper_says(analysis_of(pieces(ARTHUR, 5) + pieces(ALINE, 2, "S2", at=100)))
+        scan = self.run_json("voices", "scan")
+        self.assertIn("--last 600", self.calls()[0])
+        self.assertEqual({k: scan[k] for k in ("available", "recording", "final")},
+                         {"available": True, "recording": rec.name, "final": False})
+        self.assertEqual([(v["id"], v["name"], v["state"], v["seconds"], v["last_end"]) for v in scan["voices"]],
+                         [("S1", None, "new", 20.0, 24.0), ("S2", None, "listening", 8.0, 109.0)])
+        self.assertEqual(scan["voices"][0]["clip"], {"file": str(rec / "system.wav"), "start": 20.0, "end": 24.0})
+
+        token = scan["token"]
+        self.assertIn("Not enough", self.run_cli("voices", "name", "S2", f"--token={token}", "--name=Aline", code=1).stderr)
+        self.run_cli("voices", "name", "S9", f"--token={token}", "--name=Aline", code=1)
+        self.run_cli("voices", "name", "S1", f"--token={token}", "--name=[]", code=1)
+        self.assertEqual(self.people(), {})
+        self.assertEqual(self.run_json("voices", "name", "S1", f"--token={token}", "--name= Arthur ",
+                                       f"--recording={rec.name}"), {"name": "Arthur", "samples": 1})
+        self.assertEqual(self.run_json("voices", "name", "S1", f"--token={token}", "--name=aRTHUR"),
+                         {"name": "Arthur", "samples": 2})
+        sample = self.people()["Arthur"][0]
+        self.assertEqual((sample["recording"], sample["seconds"]), (rec.name, 20.0))
+        self.assertEqual(self.mode(self.m.VOICES), 0o600)
+        self.assertEqual(self.mode(self.m.VOICES_LOCK), 0o600)
+        self.assertEqual(self.mode(rec / "voices.json"), 0o600)
+
+        scan = self.run_json("voices", "scan", rec.name, "--last", "30")
+        self.assertIn("--last 30", self.calls()[1])
+        self.assertEqual([(v["name"], v["state"]) for v in scan["voices"]], [("Arthur", "recognized"), (None, "listening")])
+        listed = self.run_json("voices")
+        self.assertEqual([(p["name"], p["samples"]) for p in listed["people"]], [("Arthur", 2)])
+        self.assertEqual(self.run_json("status")["voices"], {"available": True, "people": ["Arthur"]})
+        for args in (("voices",), ("voices", "scan")):
+            self.assertIn("Arthur", self.run_cli(*args).stdout)
+        self.assertEqual(json.loads(self.run_cli("voices", "forget", "--json", "--", "arthur").stdout), {"name": "Arthur"})
+        self.run_cli("voices", "forget", "--", "arthur", code=1)
+        self.assertEqual(self.run_json("status")["voices"]["people"], [])
+        self.assertNotIn("Arthur", self.m.LOG.read_text() if self.m.LOG.exists() else "")
+
+    def test_newest_samples_are_kept(self):
+        self.recording()
+        old = person("Arthur", *[ARTHUR] * 10)
+        for i, s in enumerate(old["samples"]):
+            s["id"] = str(i)
+        self.set_people(old)
+        self.helper_says(analysis_of(pieces(ARTHUR)))
+        token = self.run_json("voices", "scan")["token"]
+        self.run_cli("voices", "name", "S1", "--token", token, "--name", "Arthur")
+        ids = [s["id"] for s in self.people()["Arthur"]]
+        self.assertEqual((len(ids), ids[0]), (10, "1"))
+
+    def test_old_token(self):
+        rec = self.recording()
+        self.helper_says(analysis_of(pieces(ARTHUR)))
+        first = self.run_json("voices", "scan")["token"]
+        self.helper_says(analysis_of(pieces(ALINE)))  # S1 is now someone else
+        self.run_cli("voices", "scan")
+        # A recent list still means what the user saw on it: S1 = Arthur's voice.
+        self.run_cli("voices", "name", "S1", "--token", first, "--name", "Arthur")
+        self.assertGreater(meet.dot(self.people()["Arthur"][0]["a"], emb(ARTHUR)["a"]), 0.9)
+        for _ in range(2):
+            self.run_cli("voices", "scan")
+        for cmd in (("name", "S1", "--name", "Aline"), ("reject", "S1")):
+            for token in (first, "", "nope"):
+                err = self.run_cli("voices", *cmd, "--token", token, code=3).stderr
+                self.assertIn("changed", err)
+        self.assertEqual(list(self.people()), ["Arthur"])
+        self.assertEqual(len(self.m.load_analysis(rec)["previous"]), 2)
+
+    def test_rejection_survives_a_new_analysis_with_other_ids(self):
+        rec = self.recording()
+        lookalike = blend(ARTHUR, BRUNO, 0.45)  # ~0.77 similar: more than any two real people measured
+        self.set_people(person("Arthur", ARTHUR))
+        self.helper_says(analysis_of(pieces(lookalike)))
+        scan = self.run_json("voices", "scan")
+        self.assertEqual(scan["voices"][0]["name"], "Arthur")
+        self.assertEqual(self.run_json("voices", "reject", "S1", "--token", scan["token"]), {"name": "Arthur"})
+        self.run_cli("voices", "reject", "S1", "--token", scan["token"], code=1)  # no name any more
+        self.helper_says(analysis_of(pieces(ARTHUR, speaker="S1") + pieces(lookalike, speaker="S2", at=200)))
+        scan = self.run_json("voices", "scan")
+        self.assertEqual({v["id"]: (v["name"], v["state"]) for v in scan["voices"]},
+                         {"S1": ("Arthur", "recognized"), "S2": (None, "new")})
+        self.assertEqual(len(self.people()["Arthur"]), 1)  # a sample from another meeting stays
+        # Another recording isn't affected.
+        other = self.recording("2026-12-02_100000_y")
+        self.helper_says(analysis_of(pieces(lookalike)))
+        self.assertEqual(self.run_json("voices", "scan", other.name)["voices"][0]["name"], "Arthur")
+        # Naming the rejected voice Arthur after all undoes the rejection.
+        self.run_cli("voices", "name", "S2", "--token", scan["token"], "--name", "Arthur", "--recording", rec.name)
+        self.assertEqual(self.m.load_analysis(rec)["rejects"], [])
+
+    def test_a_wrong_name_can_be_undone(self):
+        self.recording()
+        self.helper_says(analysis_of(pieces(BRUNO) + pieces(ALINE, speaker="S2", at=100)))
+        token = self.run_json("voices", "scan")["token"]
+        for voice_id, name in (("S1", "Arthur"), ("S2", "Aline")):
+            self.run_cli("voices", "name", voice_id, "--token", token, "--name", name)
+        self.run_cli("voices", "name", "S1", "--token", token, "--name", "Bruno")  # it was Bruno
+        self.assertEqual({n: len(s) for n, s in self.people().items()}, {"Aline": 1, "Bruno": 1})
+        self.run_cli("voices", "reject", "S1", "--token", token)
+        self.assertEqual(list(self.people()), ["Aline"])
+
+    def test_a_wrong_name_from_an_earlier_meeting_can_be_corrected(self):
+        self.recording()
+        self.set_people(person("Arthur", ARTHUR, ALINE), person("Bruno", BRUNO))  # Aline was saved as Arthur
+        self.helper_says(analysis_of(pieces(ALINE)))
+        scan = self.run_json("voices", "scan")
+        self.assertEqual(scan["voices"][0]["name"], "Arthur")
+        self.run_cli("voices", "reject", "S1", "--token", scan["token"])
+        self.assertEqual(len(self.people()["Arthur"]), 2)  # not given a new name yet: may be only today
+        self.run_cli("voices", "name", "S1", "--token", scan["token"], "--name", "Aline")
+        left = self.people()
+        self.assertEqual({n: len(s) for n, s in left.items()}, {"Arthur": 1, "Bruno": 1, "Aline": 1})
+        self.assertGreater(meet.dot(left["Arthur"][0]["a"], emb(ARTHUR)["a"]), 0.9)  # his own voice stays
+        self.recording("2026-12-09_100000_z")
+        self.helper_says(analysis_of(pieces(ALINE) + pieces(ARTHUR, speaker="S2", at=100)))
+        self.assertEqual({v["id"]: v["name"] for v in self.run_json("voices", "scan")["voices"]},
+                         {"S1": "Aline", "S2": "Arthur"})
+
+    def test_a_rejected_person_no_longer_blocks_the_right_one(self):
+        self.recording()
+        self.set_people(person("Arthur", ALINE), person("Aline", ALINE))
+        self.helper_says(analysis_of(pieces(ALINE)))
+        scan = self.run_json("voices", "scan")
+        self.assertIsNone(scan["voices"][0]["name"])  # a tie
+        self.run_cli("voices", "reject", "S1", "--token", scan["token"], code=1)  # whose name?
+        self.run_cli("voices", "reject", "S1", "--token", scan["token"], "--name", "Nobody", code=1)
+        self.assertEqual(self.run_json("voices", "reject", "S1", "--token", scan["token"], "--name=arthur"),
+                         {"name": "Arthur"})
+        self.assertEqual(self.run_json("voices", "scan")["voices"][0]["name"], "Aline")
+
+    def test_a_slip_can_be_undone_when_two_people_tie(self):
+        self.recording()
+        self.set_people(person("Aline", ALINE))
+        self.helper_says(analysis_of(pieces(ALINE)))
+        token = self.run_json("voices", "scan")["token"]
+        self.run_cli("voices", "name", "S1", "--token", token, "--name", "Bruno")
+        self.assertIsNone(self.run_json("voices", "scan")["voices"][0]["name"])
+        self.assertEqual(self.run_json("voices", "reject", "S1", "--token", token), {"name": "Bruno"})
+        self.assertEqual(list(self.people()), ["Aline"])
+        self.assertEqual(self.run_json("voices", "scan")["voices"][0]["name"], "Aline")
+
+    def test_helper_time_limit(self):
+        self.assertEqual([meet.voices_limit(s) for s in (0, 100, 2160, 6000, 10800)], [60, 63, 125, 240, 240])
+        self.recording()  # 60 s of audio
+        self.run_cli("voices", "scan")
+        self.run_cli("voices", "scan", "--last", "1")
+        self.assertIn("--timeout 62", self.calls()[0])
+        self.assertIn("--timeout 61", self.calls()[1])
+
+    def test_damaged_people_file(self):
+        self.recording()
+        self.helper_says(analysis_of(pieces(ARTHUR)))
+        good, bad = person("Aline", ALINE), person("Bruno", BRUNO)
+        bad["samples"][0]["a"] = [1.0]
+        for i, (text, left) in enumerate((("{oops", []), ("[]", []), ('{"version": 1}', []),
+                                          (json.dumps({"version": 1, "people": [good, bad, 3]}), ["Aline", "Bruno"]))):
+            self.m.VOICES.write_text(text)
+            self.assertEqual(self.run_json("status")["voices"]["people"], left)
+            self.assertIn("damaged", self.run_cli("voices").stderr)
+            token = self.run_json("voices", "scan")["token"]
+            self.assertEqual(self.m.VOICES.read_text(), text)  # reading never changes it
+            self.run_cli("voices", "name", "S1", "--token", token, "--name", "Arthur")
+            self.assertEqual(sorted(self.people()), sorted(left + ["Arthur"]))
+            kept = list(self.data.glob("voices.damaged-*"))
+            self.assertEqual(len(kept), i + 1)
+            self.assertIn(text, [k.read_text() for k in kept])
+            self.assertEqual({self.mode(k) for k in kept}, {0o600})
+
+    def test_file_from_a_newer_version_is_left_alone(self):
+        self.recording()
+        self.helper_says(analysis_of(pieces(ARTHUR)))
+        token = self.run_json("voices", "scan")["token"]
+        self.m.VOICES.write_text('{"version": 2, "people": {}}')
+        self.run_cli("voices", "name", "S1", "--token", token, "--name", "Arthur", code=1)
+        self.assertEqual(self.m.VOICES.read_text(), '{"version": 2, "people": {}}')
+        self.assertEqual(self.run_json("status")["voices"]["people"], [])
+
+    def test_concurrent_names(self):
+        self.recording()
+        self.helper_says(analysis_of(pieces(ARTHUR)))
+        token = self.run_json("voices", "scan")["token"]
+        # The same voice under several names would move the sample, so others come from other recordings.
+        recs = []
+        for i in range(8):
+            rec = self.recording(f"2026-12-03_10000{i}_z")
+            self.m.save_analysis(rec, self.m.clean_analysis(analysis_of(pieces(voice(i)))), final=False)
+            recs.append((rec.name, self.m.load_analysis(rec)["token"]))
+        procs = [subprocess.Popen(["/usr/bin/python3", str(self.cli), "voices", "name", "S1", "--token", token,
+                                   "--name", name, "--recording", rec], stdout=subprocess.DEVNULL)
+                 for i, (rec, token) in enumerate(recs) for name in (f"P{i}", f"P{i}")]
+        self.assertEqual([p.wait() for p in procs], [0] * 16)
+        self.assertEqual({n: len(s) for n, s in self.people().items()}, {f"P{i}": 2 for i in range(8)})
+
+    def test_recording_ids_are_checked(self):
+        self.recording()
+        for bad in ("../../x", "..", "/etc", ""):
+            self.assertIn("Invalid", self.run_cli("voices", "scan", bad, "--json", code=1).stderr)
+            for cmd in (("name", "S1", "--name", "A"), ("reject", "S1")):
+                self.assertIn("Invalid", self.run_cli("voices", *cmd, "--token", "t", "--recording", bad, code=1).stderr)
+        self.assertFalse(self.run_json("voices", "scan", "missing")["available"])
+        self.assertFalse((self.m.RECORDINGS / "missing").exists())
+        self.run_cli("voices", "reject", "S1", "--token", "t", "--recording", "missing", code=1)
+        self.assertEqual(self.calls(), [])
+
+    def test_not_available(self):
+        self.assertEqual(self.run_json("voices", "scan"), {"available": False, "reason": "Not recording."})
+        self.recording()
+        self.helper("echo boom >&2; exit 4")
+        self.assertIn("boom", self.run_json("voices", "scan")["reason"])
+        self.helper("echo garbage")
+        self.assertIn("unusable", self.run_json("voices", "scan")["reason"])
+        self.models.rmdir()
+        self.assertFalse(self.run_json("voices", "scan")["available"])
+        self.assertEqual(self.run_json("status")["voices"], {"available": False, "people": []})
+        self.models.mkdir()
+        (self.bin / "meet-voices").unlink()
+        self.assertFalse(self.run_json("voices", "scan")["available"])
+
+    def test_nothing_recorded_yet(self):
+        rec = self.recording()
+        (rec / "system.wav").unlink()
+        self.assertEqual(self.run_json("voices", "scan"), {"available": True, "token": "", "recording": rec.name,
+                                                          "final": False, "voices": []})
+
+
+class CancelTests(VoicesCase):
+    def recorder(self):
+        """A process whose command line is this copy's recorder; reaped as soon as it ends."""
+        (self.bin / "meet-capture").symlink_to("/bin/sleep")
+        proc = subprocess.Popen([str(self.bin / "meet-capture"), "60"], start_new_session=True)
+        threading.Thread(target=proc.wait, daemon=True).start()
+        self.addCleanup(proc.kill)
+        return proc
+
+    def running(self, pid):
+        rec = self.recording()
+        cur = self.m.read_json(self.m.CURRENT)
+        self.m.write_json(self.m.CURRENT, dict(cur, pid=pid))
+        return rec
+
+    def assert_gone(self, rec):
+        self.assertFalse(rec.exists())
+        self.assertFalse(self.m.CURRENT.exists())
+        self.assertFalse(self.inbox.exists() and list(self.inbox.iterdir()))
+        self.assertFalse(self.m.HISTORY.exists())
+        status = self.run_json("status")
+        self.assertIsNone(status["recording"])
+        self.assertEqual(status["jobs"], [])
+
+    def test_stops_the_recorder_and_deletes_everything(self):
+        proc = self.recorder()
+        rec = self.running(proc.pid)
+        other = self.recording("2026-12-01_090000_y", status="failed", current=False)
+        self.run_cli("cancel", "--yes", "--", rec.name)
+        self.assertIsNotNone(proc.wait(5))
+        self.assert_gone_except(rec, other)
+
+    def assert_gone_except(self, rec, other):
+        self.assertFalse(rec.exists())
+        self.assertTrue((other / "system.wav").exists())
+        self.assertFalse(self.m.CURRENT.exists())
+
+    def test_needs_yes_without_a_terminal(self):
+        rec = self.recording()
+        self.assertIn("--yes", self.run_cli("cancel", code=1).stderr)
+        self.assertTrue((rec / "system.wav").exists())
+        self.assertTrue(self.m.CURRENT.exists())
+
+    def test_another_recording_id_deletes_nothing(self):
+        rec = self.recording()
+        for other in ("2026-12-01_090000_y", ""):
+            self.run_cli("cancel", "--yes", other, code=1)
+        self.assertTrue((rec / "system.wav").exists())
+        self.assertTrue(self.m.CURRENT.exists())
+
+    def test_crashed_recording(self):
+        proc = subprocess.Popen(["/usr/bin/true"])
+        proc.wait()
+        rec = self.running(proc.pid)
+        self.run_cli("cancel", "--yes")
+        self.assert_gone(rec)
+
+    def test_nothing_running(self):
+        self.recording(current=False, status="failed")
+        self.assertIn("Not recording", self.run_cli("cancel", "--yes", code=1).stderr)
+        self.assertEqual(len(self.m.recording_dirs()), 1)
+
+    def test_never_deletes_outside_recordings(self):
+        outside = self.tmp / "precious"
+        outside.mkdir()
+        proc = subprocess.Popen(["/usr/bin/true"])
+        proc.wait()
+        self.m.write_json(self.m.CURRENT, {"id": "x", "dir": str(outside), "pid": proc.pid, "initiative": "x",
+                                           "started_at": "2026-12-01T10:00:00+00:00"})
+        self.run_cli("cancel", "--yes", code=1)
+        self.assertTrue(outside.exists())
+
+    def test_during_a_voice_scan(self):
+        rec = self.running(self.recorder().pid)
+        self.helper(f'touch "$here/started"; sleep 1.5; cat "$here/out.json"')
+        scan = subprocess.Popen(["/usr/bin/python3", str(self.cli), "voices", "scan", "--json"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if (self.bin / "started").exists():
+                break
+            threading.Event().wait(0.05)
+        self.run_cli("cancel", "--yes")
+        err = scan.communicate(timeout=20)[1]
+        self.assertNotIn("Traceback", err)
+        self.assert_gone(rec)
+
+
+class VoicesProcessTests(VoicesCase):
+    """`process()` end to end. Text times are wav time; the system track starts 2 s late."""
+
+    def setUp(self):
+        super().setUp()
+        self.whisper_says([("hello there my friends", 0, 14), ("and this is Aline speaking", 14, 28),
+                           ("both of us at once", 30, 40), ("who could this one be", 50, 58)],
+                          [("good morning to all", 42, 44)])
+        self.stopped = dict(status="stopped", current=False, stopped_at="2026-12-01T10:01:00+00:00")
+        self.analysis = analysis_of(pieces(ARTHUR, 3) + pieces(ALINE, 3, "S2", at=14)
+                                    + pieces(BRUNO, 3, "S3", at=45))
+        self.analysis["segments"] = [{"speaker": s, "start": a, "end": b} for s, a, b in (
+            ("S1", 0, 14), ("S2", 14, 28), ("S1", 30, 35), ("S2", 35, 40), ("S3", 45, 59))]
+        self.helper_says(self.analysis)
+
+    def transcript(self, rec):
+        path = self.m.process(rec)
+        self.assertIsNotNone(path, self.m.LOG.read_text())
+        return path.read_text(encoding="utf-8")
+
+    def baseline(self):
+        """Today's transcript: the feature isn't installed."""
+        (self.bin / "meet-voices").rename(self.bin / "off")
+        text = self.transcript(self.recording("2026-12-01_090000_x", **self.stopped))
+        (self.bin / "off").rename(self.bin / "meet-voices")
+        self.assertEqual(self.calls(), [])
+        return text
+
+    def test_names_in_the_transcript(self):
+        self.set_people(person("Arthur", ARTHUR), person("Aline", ALINE))
+        rec = self.recording(**self.stopped)
+        text = self.transcript(rec)
+        self.assertIn('\nspeakers: ["Arthur", "Aline"]\n', text)
+        lines = [l for l in text.splitlines() if l.startswith("**") and not l.startswith("**[")]
+        self.assertEqual(lines, ["**Them:** [Arthur] hello there my friends",
+                                 "**Them:** [Aline] and this is Aline speaking", "**Them:** both of us at once",
+                                 "**Me:** good morning to all", "**Them:** who could this one be"])
+        self.assertTrue(all(LINE.match(l) for l in lines))
+        self.assertFalse(rec.exists())
+        self.assertNotIn("--last", self.calls()[0])
+        self.assertNotIn("Arthur", self.m.LOG.read_text())
+        self.assertNotIn("Core ML", self.m.LOG.read_text())
+        # Nobody known: the same text as without the feature.
+        self.m.VOICES.unlink()
+        self.assertEqual(self.transcript(self.recording(**self.stopped)), self.baseline_without_calls())
+
+    def baseline_without_calls(self):
+        (self.bin / "calls").unlink()
+        return self.baseline()
+
+    def test_failures_leave_the_transcript_as_today(self):
+        plain = self.baseline()
+        self.set_people(person("Arthur", ARTHUR), person("Aline", ALINE))
+        nan = json.dumps(self.analysis).replace('"start": 0', '"start": NaN')
+        (self.bin / "nan.json").write_text(nan)
+        self.m.VOICE_TIMEOUT, self.m.VOICE_TIMEOUT_RATE = 1, 0
+        for mode in ("exit 1", "kill -SEGV $$", "echo '{\"segments\": ['", "echo '[]'", "true", "sleep 20",
+                     'cat "$here/nan.json"', "head -c 100000 /dev/urandom", "python3 -c 'print(\"[\" * 200000)'"):
+            self.helper(mode)
+            with self.subTest(mode):
+                self.assertEqual(self.transcript(self.recording(**self.stopped)), plain)
+        self.models.rmdir()
+        self.assertEqual(self.transcript(self.recording(**self.stopped)), plain)
+        self.models.mkdir()
+        self.helper_says(self.analysis)
+        self.m.VOICES.write_text("{oops")
+        self.assertEqual(self.transcript(self.recording(**self.stopped)), plain)
+        self.assertEqual(self.m.VOICES.read_text(), "{oops")
+        for broken in ("identify", "label_segments", "load_people", "load_analysis"):
+            with self.subTest(broken), unittest.mock.patch.object(self.m, broken, side_effect=RuntimeError("x")):
+                self.assertEqual(self.transcript(self.recording(**self.stopped)), plain)
+
+    def test_name_entered_in_the_tags_step(self):
+        now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        rec = self.recording(**dict(self.stopped, stopped_at=now), awaiting_tags=True)
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.transcript(rec)))
+        t.start()
+        for _ in range(200):
+            scan = self.run_json("voices", "scan", rec.name)
+            if scan.get("final"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.run_json("voices", "scan", rec.name)["token"], scan["token"])
+        self.assertEqual(len(self.calls()), 1)  # the scans reused the worker's analysis
+        self.run_cli("voices", "name", "S1", "--token", scan["token"], "--name", "Arthur")
+        self.run_cli("tag", rec.name, "--tags", "a")
+        t.join(20)
+        self.assertIn("**Them:** [Arthur] hello there my friends\n", out[0])
+        self.assertIn("**Them:** and this is Aline speaking", out[0])
+
+    def test_scan_during_and_after_the_worker(self):
+        worker = dict(self.stopped, status="transcribing")
+        rec = self.recording(**worker, worker_pid=os.getpid())
+        self.assertEqual(self.run_json("voices", "scan", rec.name)["voices"], [])
+        self.assertEqual(self.calls(), [])  # the worker is on it
+        live = self.m.save_analysis(rec, self.m.clean_analysis(self.analysis), final=False)
+        scan = self.run_json("voices", "scan", rec.name)
+        self.assertEqual((scan["token"], scan["final"], len(scan["voices"])), (live["token"], False, 3))
+        self.helper("exit 1")
+        self.m.analyze_final(rec)  # it failed: nothing better is coming, the list stays usable
+        scan = self.run_json("voices", "scan", rec.name)
+        self.assertEqual((scan["token"], scan["final"], len(scan["voices"])), (live["token"], True, 3))
+        self.helper_says(self.analysis)
+        self.m.analyze_final(rec)  # a retry
+        final = self.m.load_analysis(rec)
+        self.assertEqual((final["final"], final["failed"]), (True, False))
+        # A live scan that ends late doesn't replace it.
+        late = self.m.save_analysis(rec, self.m.clean_analysis(analysis_of([])), final=False)
+        self.assertEqual(late["token"], final["token"])
+        self.assertEqual(self.run_json("voices", "scan", rec.name)["token"], final["token"])
+        self.run_cli("voices", "name", "S1", "--token", live["token"], "--name", "Arthur", "--recording", rec.name)
+
+    def test_failed_analysis_without_any_scan(self):
+        rec = self.recording(**dict(self.stopped, status="transcribing"), worker_pid=os.getpid())
+        self.helper("exit 1")
+        self.m.analyze_final(rec)
+        scan = self.run_json("voices", "scan", rec.name)
+        self.assertEqual((scan["final"], scan["voices"]), (True, []))
+        self.assertIs(self.m.name_segments(rec, segs := [seg("a", speaker="Them")], 0), segs)
+
+    def test_scan_of_a_kept_recording_is_final(self):
+        rec = self.recording(**dict(self.stopped, status="done"))
+        first = self.run_json("voices", "scan", rec.name)
+        self.assertTrue(first["final"])
+        self.assertEqual(self.run_json("voices", "scan", rec.name)["token"], first["token"])
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_scan_whose_recording_is_deleted_meanwhile(self):
+        rec = self.recording()
+        self.helper(f'rm -rf "{rec}"; cat "$here/out.json"')
+        self.assertFalse(self.run_json("voices", "scan")["available"])
+        self.assertFalse(rec.exists())
+
+    def test_three_hour_meeting_is_fast(self):
+        folks = [voice(i) for i in range(12)]
+        self.set_people(*[person(f"P{i}", *[v] * 10) for i, v in enumerate(folks)])
+        emb_of = [emb(v) for v in folks]
+        ps = [dict(emb_of[i // 20 % 8], speaker=f"S{i // 20 % 8}", start=i * 5.0, end=i * 5.0 + 4) for i in range(2000)]
+        rec = self.recording(**self.stopped)
+        self.m.save_analysis(rec, self.m.clean_analysis(analysis_of(ps)), final=True)
+        t0 = time.time()
+        out = self.m.name_segments(rec, [seg("x", i * 5.0, i * 5.0 + 4, "Them") for i in range(2000)], 0)
+        took = time.time() - t0
+        self.assertEqual(sum("name" in s for s in out), 2000)
+        self.assertLess(took, 30)
+        t0 = time.time()
+        self.m.voices_view(rec, self.m.load_analysis(rec), self.m.load_people()[0])
+        print(f"\n[3 h meeting, 12 people x 10 samples: names {took:.1f}s, scan of the final {time.time() - t0:.1f}s]")
 
 
 if __name__ == "__main__":

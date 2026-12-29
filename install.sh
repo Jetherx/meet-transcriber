@@ -138,6 +138,23 @@ fetch() { # file url size sha1
 fetch ggml-large-v3-turbo.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin "~1.6 GB" 4af2b29d7ec73d781377bfd1758ca957a807e941
 fetch ggml-silero-v5.1.2.bin https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin "~1 MB" a372f48dcf0bd9e4330eef2802bc46e061c19634
 
+echo "==> Voice recognition (optional)"
+if [ -x bin/meet-voices ] && [ -d "$MODELS/voices" ]; then
+  echo "found bin/meet-voices and its models"
+elif ask "Recognize who is speaking? Builds a helper from FluidAudio (GitHub) and downloads its models from Hugging Face (~50 MB). Everything still runs on this Mac."; then
+  if [ ! -x bin/meet-voices ]; then ./build.sh --voices; fi
+  # Downloaded to a temporary folder and renamed, so a failed download never looks installed.
+  if [ -x bin/meet-voices ] && [ ! -d "$MODELS/voices" ]; then
+    NEW_VOICES=$(mktemp -d "$MODELS/.voices.XXXXXX")
+    if bin/meet-voices --download --models "$NEW_VOICES" 2>/dev/null; then
+      mv "$NEW_VOICES" "$MODELS/voices"
+    else
+      rm -rf "${NEW_VOICES:?}"
+      echo "warning: the voice models didn't download; transcripts won't have names. Run ./install.sh again to retry."
+    fi
+  fi
+fi
+
 echo "==> Config $CONFIG"
 if [ -L "$CONFIG" ] || [ -L "$(dirname "$CONFIG")" ]; then
   die "refusing to follow a symlink at $CONFIG"

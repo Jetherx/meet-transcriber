@@ -1,10 +1,12 @@
 # meet
 
+A fork of [m-artinho/meet-transcriber](https://github.com/m-artinho/meet-transcriber) that adds voice recognition (names in the transcript) and canceling a recording.
+
 Record a meeting from your side on a Mac (your mic + the meeting's system audio), transcribe it locally with whisper.cpp, and drop a markdown transcript into a folder of your choice, such as an Obsidian vault or a notes inbox.
 
 - **Local only.** Audio is captured with Core Audio and transcribed with whisper.cpp on the GPU (Metal). Nothing is uploaded and no bot joins the call.
 - **Your audio routing is untouched.** System audio is captured with a Core Audio *process tap*: no BlackHole, no Multi-Output Device. You keep hearing the meeting and your meeting app keeps your mic.
-- **Me / Them.** Your mic is one track and system audio is the other, so speaker labels come from which track the speech is on. There's no diarization of the other side.
+- **Me / Them.** Your mic is one track and system audio is the other, so speaker labels come from which track the speech is on. Telling apart the people on the other side is optional, see [who said what](#menu-bar-app).
 - **Works with any meeting app** (Teams, Zoom, Meet in a browser…), because it records the Mac's audio, not the app.
 - **Menu bar app or terminal.** A small menu bar app shows a red dot and timer while recording, so you can't forget one is running. Everything also works from the `meet` command.
 - **Doesn't let you forget to record.** When a meeting app starts using your mic, the menu bar app offers to record, and (optionally) fills in the meeting's name from your calendar.
@@ -17,13 +19,14 @@ Record a meeting from your side on a Mac (your mic + the meeting's system audio)
 - Xcode Command Line Tools: `xcode-select --install`.
 - [Homebrew](https://brew.sh), for whisper.cpp.
 - About 2 GB of disk space for the model.
+- Voice recognition (optional) needs Swift 6.1 or later to build and another 50 MB for its models. Without it, everything else works.
 
 ## Setup
 
 Open **Terminal** (⌘Space, type "Terminal") and paste these two lines, one at a time:
 
 ```bash
-cd ~ && git clone https://github.com/m-artinho/meet-transcriber.git
+cd ~ && git clone https://github.com/Jetherx/meet-transcriber.git
 ```
 
 ```bash
@@ -119,6 +122,10 @@ While recording, a thin red bar runs along the bottom of every screen (orange wh
 
 The app is a front end for the `meet` command: it runs `meet start`, `meet stop`, `meet status --json` and so on, so the app and the terminal always agree. You can start in one and stop in the other.
 
+**Who said what (optional):** `./install.sh` offers voice recognition. While recording, the panel lists the voices it hears in the system audio. Give a new voice a name once and later meetings recognize it, also in the step after Stop, where you can play a few seconds of each voice. Recognized people show as `**Them:** [Ana] …` and in the note's `speakers`. A name is written only when two different voice models agree, with a clear lead over everyone else you've named, and most of that voice's speech confirms it. Otherwise the line stays plain `**Them:**`: short replies, people talking over each other, and voices you haven't named. If it gets one wrong, click **Not Ana**. ⋯ → **Known voices** forgets a person. In measurements on 16 recorded meetings (English, 3 or 4 people), 0.2% of the clear speech got a wrong name and about 85% of what known people said got the right one.
+
+A voiceprint is a list of numbers, kept in `~/Library/Application Support/meet/voices.json` on this Mac, never audio. It is still biometric data about someone, so tell people before you save their voice.
+
 **Hotkeys, Raycast, Shortcuts:** the app handles `meetbar://` links:
 
 ```bash
@@ -143,6 +150,7 @@ The slug is made so Obsidian links always work: lowercase letters and digits onl
 - `meet stop --tags-later` doesn't ask; the transcript waits (up to 10 min) for `meet tag --tags "pricing, q4"` (or `--tags ""` for none). This is what the menu bar app uses.
 - `meet stop --wait` transcribes in the foreground.
 - `meet start <name> --keep-audio` or `meet stop --keep-audio` keeps the WAVs after success.
+- `meet cancel` stops the recording and deletes it: no audio, no transcript, no way back. It asks first (`--yes` skips that). In the app it's **Cancel without saving…** under Stop recording.
 - `meet restart-audio` restarts the system-audio capture of the running recording without stopping it (when the other side went silent). A recording started before this update can't do it; stop and start instead.
 - `meet retry [id]` re-runs a failed or interrupted transcription (latest by default).
 - `meet doctor` checks the setup and lists input devices.
@@ -283,3 +291,5 @@ Then remove `meet-capture` from System Settings → Privacy & Security → Micro
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The optional voice recognition uses [FluidAudio](https://github.com/FluidInference/FluidAudio) (Apache-2.0). `install.sh` downloads its models from Hugging Face; they are not part of this repo and have their own licenses: [speaker-diarization-coreml](https://huggingface.co/FluidInference/speaker-diarization-coreml) (pyannote, WeSpeaker) and [campplus-coreml](https://huggingface.co/FluidInference/campplus-coreml) (CAM++).

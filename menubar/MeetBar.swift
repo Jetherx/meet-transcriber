@@ -11,8 +11,11 @@
 // when a meeting app (Teams, Zoom, FaceTime, Slack, a browser) starts using the mic.
 // Optionally (⋯ → Name meetings from Calendar, off by default) that suggestion
 // fills in the name of the calendar event you're joining.
+// While recording and in the tags step, a Voices group names the people heard on the
+// call (`meet voices`), when that's installed.
 
 import AppKit
+import AVFoundation
 import Combine
 import CoreAudio
 import EventKit
@@ -21,19 +24,19 @@ import SwiftUI
 
 // MARK: - `meet status --json`
 
-struct Levels: Decodable {
+struct Levels: Decodable, Equatable {
     let peak_recent: Double
     let peak_max: Double
     let filled_recent: Double?
     let seconds: Double?
 }
 
-struct LevelsFile: Decodable {
+struct LevelsFile: Decodable, Equatable {
     let mic: Levels
     let system: Levels
 }
 
-struct Recording: Decodable {
+struct Recording: Decodable, Equatable {
     let id: String
     let name: String
     let started_at: String
@@ -42,7 +45,7 @@ struct Recording: Decodable {
     let mic: String? // input device the recorder has open (from its log)
 }
 
-struct Job: Decodable, Identifiable {
+struct Job: Decodable, Equatable, Identifiable {
     let id: String
     let name: String
     let state: String // stopping | transcribing | awaiting-tags | interrupted | stopped | failed
@@ -51,19 +54,20 @@ struct Job: Decodable, Identifiable {
     let awaiting_tags: Bool?
 }
 
-struct Recent: Decodable, Identifiable {
+struct Recent: Decodable, Equatable, Identifiable {
     var id: String { path }
     let name: String
     let path: String
     let finished_at: String
 }
 
-struct Status: Decodable {
+struct Status: Decodable, Equatable {
     let recording: Recording?
     let jobs: [Job]
     let recent: [Recent]
     let inbox: String
     let known_tags: [String]?
+    let voices: VoicesStatus? // nil with a CLI that has no `meet voices`
 }
 
 /// `meet inputs --json`: input devices and which one the next recording uses.
@@ -131,13 +135,21 @@ func hms(_ t: TimeInterval) -> String {
 final class Model: ObservableObject {
     static let shared = Model()
 
-    @Published var status: Status?
+    @Published var status: Status? {
+        didSet { if status?.recording != nil { ClipPlayer.shared.stop() } } // the recording would pick it up
+    }
     @Published var busy: String?          // "Starting…" / "Stopping…"
     @Published var message: String?       // last error from the CLI
     @Published var doctor: String?        // `meet doctor` output, when shown
     @Published var inputs: Inputs?        // for the mic picker; loaded when the panel opens
-    @Published var now = Date()
+    /// The clock behind every timer shown. Not published: `tick` redraws, and only what is on screen.
+    private(set) var now = Date()
     @Published var quietFor: TimeInterval = 0
+    /// The panel is open. While it's closed nothing redraws it every second.
+    var panelShown = false
+    var bannerShown = false // one of the recording banners, which show timers too
+    /// Menu bar timer and safeguards, every second of a recording while the panel is closed.
+    var onTick: (() -> Void)?
     @Published var systemHeard = false    // the system track had sound at some point in this recording
 
     static let silentAlert: TimeInterval = 30       // system audio silent this long in a call -> banner with Restart
@@ -191,7 +203,10 @@ final class Model: ObservableObject {
     private func tick() {
         now = Date()
         ticks += 1
-        if ticks % ((isRecording || isTranscribing || busy != nil) ? 2 : 5) == 0 { refresh() }
+        if panelShown || bannerShown { objectWillChange.send() } else if isRecording { onTick?() }
+        scanVoices(maxAge: panelShown ? Model.voiceScan : Model.voiceScanClosed)
+        // Every second while a clip plays: a recording started from the terminal must stop it.
+        if ClipPlayer.shared.playing != nil || ticks % ((isRecording || isTranscribing || busy != nil) ? 2 : 5) == 0 { refresh() }
     }
 
     private var refreshing = false
@@ -218,9 +233,13 @@ final class Model: ObservableObject {
     }
 
     private func apply(_ s: Status) {
-        status = s
+        if status != s { status = s } // publishing redraws, so only for a change
+        voiceSessions = voiceSessions.filter { id, _ in
+            id == s.recording?.id || id == stoppedID || s.jobs.contains { $0.id == id }
+        }
         if let job = awaitingTags, !askedForTags.contains(job.id) {
             askedForTags.insert(job.id)
+            voiceSessions[job.id]?.focused = nil // the recording's fields are gone
             showPanel?()
         }
         if needsInbox, !askedForInbox {
@@ -229,8 +248,8 @@ final class Model: ObservableObject {
         }
         guard let r = s.recording, r.alive else {
             recordingID = nil
-            quietFor = 0
-            systemHeard = false
+            if quietFor != 0 { quietFor = 0 }
+            if systemHeard { systemHeard = false }
             return
         }
         if r.id != recordingID { // new recording: reset the watchdog
@@ -241,8 +260,12 @@ final class Model: ObservableObject {
             longAlertsSent = 0
         }
         // "Meeting audio" = the system track; the mic hears the room even after a call ends.
-        if let lv = r.levels, lv.system.peak_recent > 0.003 { lastSound = Date(); systemHeard = true }
-        quietFor = Date().timeIntervalSince(lastSound)
+        if let lv = r.levels, lv.system.peak_recent > 0.003 {
+            lastSound = Date()
+            if !systemHeard { systemHeard = true }
+        }
+        let quiet = Date().timeIntervalSince(lastSound)
+        if quiet >= 1 || quietFor >= 1 { quietFor = quiet }
         if quietFor >= Model.quietAlert, Date().timeIntervalSince(lastQuietAlert) >= Model.quietRepeat {
             lastQuietAlert = Date()
             notify("No meeting audio for \(Int(quietFor / 60)) min. Still recording '\(r.name)'?")
@@ -271,6 +294,7 @@ final class Model: ObservableObject {
     }
 
     func start(_ name: String, done: @escaping () -> Void, failed: (() -> Void)? = nil) {
+        ClipPlayer.shared.stop() // the recording would pick it up
         perform("Starting…", ["start", "--", name], onSuccess: done, onFailure: failed)
     }
     /// The panel's Start recording (and the meeting suggestion's Record): the typed name,
@@ -280,8 +304,38 @@ final class Model: ObservableObject {
         start(n.isEmpty ? "Meeting" : n, done: done, failed: failed)
     }
     /// Stop now; tags are asked for in the next step (the transcript waits for them).
-    func stop(done: @escaping () -> Void = {}) { perform("Stopping…", ["stop", "--tags-later"], onSuccess: done) }
-    func stop(tags: String) { perform("Stopping…", ["stop", "--tags=\(tags)"]) }
+    func stop(done: @escaping () -> Void = {}) { stop(["--tags-later"], done) }
+    func stop(tags: String) { stop(["--tags=\(tags)"]) }
+    private func stop(_ args: [String], _ done: @escaping () -> Void = {}) {
+        stoppedID = recording?.id
+        if let id = stoppedID { voiceSessions[id]?.focused = nil } // typed text stays
+        perform("Stopping…", ["stop"] + args, onSuccess: done, onFailure: { self.stoppedID = nil })
+    }
+    /// Cancel without saving…: asks, then deletes the recording. Only from the panel: a `meetbar://` link
+    /// must never delete one.
+    func cancelRecording(_ r: Recording) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Cancel \"\(r.name)\" without saving?"
+        alert.informativeText = "The recording stops and its audio is deleted. There won't be a transcript, and this can't be undone."
+        alert.addButton(withTitle: "Delete recording").hasDestructiveAction = true
+        alert.addButton(withTitle: "Keep recording") // Esc
+        alert.buttons[0].keyEquivalent = ""  // Enter must not delete
+        alert.buttons[1].keyEquivalent = "\u{1b}"
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        cancelRecording(confirmed: r.id)
+    }
+    func cancelRecording(confirmed id: String) {
+        stoppedID = id
+        voiceSessions[id]?.focused = nil
+        perform(Model.canceling, ["cancel", "--yes", "--", id], onFailure: { self.stoppedID = nil; self.showPanel?() })
+    }
+    static let canceling = "Canceling…"
+    /// Stop or Cancel was pressed: the recording is over as far as the reminders go, also in the
+    /// moment between the CLI's answer and the next status.
+    var isEnding: Bool { recording != nil && recording?.id == stoppedID }
+
     func tag(_ id: String, _ tags: String, done: @escaping () -> Void = {}) {
         perform("Saving tags…", ["tag", id, "--tags=\(tags)"], onSuccess: done)
     }
@@ -348,13 +402,16 @@ final class Model: ObservableObject {
 
     func openLog() { open(NSHomeDirectory() + "/Library/Logs/meet/meet.log") }
 
-    var openAtLogin: Bool {
-        get { SMAppService.mainApp.status == .enabled }
-        set {
-            do { if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
-            catch { message = "Open at login: \(error.localizedDescription)" }
-            objectWillChange.send()
-        }
+    /// Read when the panel opens: each read asks a system daemon, too slow for every redraw.
+    @Published private(set) var openAtLogin = false
+    func loadOpenAtLogin() {
+        let on = SMAppService.mainApp.status == .enabled
+        if openAtLogin != on { openAtLogin = on }
+    }
+    func setOpenAtLogin(_ on: Bool) {
+        do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+        catch { message = "Open at login: \(error.localizedDescription)" }
+        loadOpenAtLogin()
     }
 
     /// Open at login is on by default: the first launch from an Applications folder turns it on, once.
@@ -371,6 +428,90 @@ final class Model: ObservableObject {
         } catch {
             NSLog("Open at login: \(error.localizedDescription)") // tried again at the next launch
         }
+    }
+
+    // Voices (see `VoiceSession`)
+
+    static let voiceScan: TimeInterval = 45        // between scans while recording, panel open
+    static let voiceScanClosed: TimeInterval = 300 // panel closed: just so it has something to show when it opens
+    static let voiceScanOnOpen: TimeInterval = 15  // the panel opening rescans anything older
+    static let voiceFirstScan: TimeInterval = 15   // before this there's nothing to tell apart
+    static let voiceFinalPoll: TimeInterval = 5    // after the stop, until the whole recording is analyzed
+
+    private var voiceSessions: [String: VoiceSession] = [:]
+    private var stoppedID: String? // Stop was pressed for this one: no more scans of it as a live recording
+
+    var voicesAvailable: Bool { status?.voices?.available == true }
+    var knownVoices: [String] { status?.voices?.people ?? [] }
+
+    /// The voices of one recording, from its first scan to the end of its tags step.
+    /// Nil hides the group.
+    func voices(_ id: String) -> VoiceSession? {
+        guard voicesAvailable else { return nil }
+        if let s = voiceSessions[id] { return s }
+        let s = VoiceSession(recording: id)
+        voiceSessions[id] = s
+        return s
+    }
+
+    /// Starts a scan if one is due. Called every second; `maxAge` is shorter when the panel opens.
+    func scanVoices(maxAge: TimeInterval) {
+        guard voicesAvailable, busy == nil else { return }
+        if isRecording, awaitingTags == nil, let r = recording, r.id != stoppedID, elapsed >= Model.voiceFirstScan {
+            voices(r.id)?.scanIfDue(maxAge: maxAge)
+        }
+        if let job = awaitingTags, let s = voices(job.id) {
+            s.scanIfDue(maxAge: s.isFinal ? .infinity : s.failed ? Model.voiceScan : Model.voiceFinalPoll)
+        }
+    }
+
+    func panelOpened() {
+        panelShown = true
+        now = Date()
+        loadOpenAtLogin()
+        objectWillChange.send()
+        scanVoices(maxAge: Model.voiceScanOnOpen)
+    }
+
+    func panelClosed() {
+        panelShown = false
+        ClipPlayer.shared.stop()
+        voiceSessions.values.forEach { $0.focused = nil } // typed text still holds the rescans
+    }
+
+    /// The tags step's Save and Skip: names typed but not saved go first. If one can't be saved, the
+    /// tags aren't sent and the panel says so (it may have been closed meanwhile); pressing again
+    /// goes on without the names that failed.
+    func finish(_ job: Job, tags: String, done: @escaping () -> Void) {
+        ClipPlayer.shared.stop()
+        guard let s = voices(job.id), s.hasUntried || s.saving != nil else { return tag(job.id, tags, done: done) }
+        busy = "Saving names…"
+        message = nil
+        s.saveAll { problem in
+            self.busy = nil
+            guard let problem else { return self.tag(job.id, tags, done: done) }
+            self.message = "Tags not saved yet. \(problem) Press Save tags or Skip again to go on without that."
+            self.showPanel?()
+        }
+    }
+
+    /// ⋯ → Known voices → Forget…
+    func forgetVoice(_ name: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Forget \(name)'s voice?"
+        alert.informativeText = "New transcripts won't name \(name) until you name that voice again. Existing transcripts don't change."
+        alert.addButton(withTitle: "Forget").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel") // Esc
+        alert.buttons[0].keyEquivalent = ""  // Enter must not delete
+        NSApp.activate()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        forgetVoice(confirmed: name)
+    }
+    func forgetVoice(confirmed name: String) {
+        perform("Forgetting \(name)…", ["voices", "forget", "--", name], onSuccess: {
+            self.voiceSessions.values.forEach { $0.forgotten(name) }
+        })
     }
 
     /// ⋯ → Name meetings from Calendar (see `CalendarNames`).
@@ -471,10 +612,24 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let r = model.recording {
-                if r.alive { recordingSection(r) } else { crashedSection(r) }
+                if r.alive {
+                    recordingSection(r)
+                    // Below Stop, so rows coming and going never move that button.
+                    // Not next to a tags step, which has its own: one group at a time.
+                    if model.awaitingTags == nil, let voices = model.voices(r.id) {
+                        VoicesGroup(session: voices, people: model.knownVoices,
+                                    position: r.levels?.system.seconds ?? model.elapsed)
+                    }
+                } else { crashedSection(r) }
             }
             if let job = model.awaitingTags {
                 tagsSection(job)
+                // Below Save tags, for the same reason as below Stop.
+                if let voices = model.voices(job.id) {
+                    VoicesGroup(session: voices, people: model.knownVoices, position: nil,
+                                canPlay: model.recording == nil && model.busy == nil,
+                                compact: model.recording != nil)
+                }
             } else if model.recording == nil {
                 if model.needsInbox { inboxSection } else { idleSection }
             }
@@ -485,7 +640,8 @@ struct Panel: View {
                 Text(msg).font(.caption).foregroundStyle(.red).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             jobsSection
-            recentSection
+            // Left out when a recording and a tags step with voices already fill the panel.
+            if model.recording == nil || model.awaitingTags == nil || !model.voicesAvailable { recentSection }
             if let doc = model.doctor { doctorSection(doc) }
             Divider()
             footer
@@ -493,6 +649,10 @@ struct Panel: View {
         .padding(14)
         .frame(width: 320)
         .fixedSize(horizontal: false, vertical: true) // report the real height to the popover
+        .onReceive(NotificationCenter.default.publisher(for: NSPopover.didShowNotification)) { _ in
+            model.panelOpened()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSPopover.didCloseNotification)) { _ in model.panelClosed() }
     }
 
     private var idleSection: some View {
@@ -598,6 +758,12 @@ struct Panel: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.busy != nil)
+            Button { model.cancelRecording(r) } label: {
+                Text("Cancel without saving…").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.busy != nil)
+            .help("Stops and deletes this recording. No transcript.")
         }
     }
 
@@ -626,7 +792,7 @@ struct Panel: View {
                 }
             }
             HStack {
-                Button("Skip") { model.tag(job.id, "") { tags = "" } }
+                Button("Skip") { if model.busy == nil { model.finish(job, tags: "") { tags = "" } } }
                 Spacer()
                 Button("Save tags") { saveTags(job) }
                     .buttonStyle(.borderedProminent)
@@ -677,13 +843,17 @@ struct Panel: View {
 
     private func saveTags(_ job: Job) {
         guard model.busy == nil else { return }
-        model.tag(job.id, tags) { tags = "" }
+        model.finish(job, tags: tags) { tags = "" }
     }
 
     private func crashedSection(_ r: Recording) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("'\(r.name)' stopped unexpectedly", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Button("Transcribe what was captured") { model.stop() }.disabled(model.busy != nil)
+            HStack {
+                Button("Transcribe what was captured") { model.stop() }
+                Button("Delete…") { model.cancelRecording(r) }.help("Deletes what was captured. No transcript.")
+            }
+            .disabled(model.busy != nil)
         }
     }
 
@@ -752,7 +922,7 @@ struct Panel: View {
             Menu {
                 Button("Check setup…") { model.runDoctor() }
                 Button("Change transcripts folder…") { model.chooseInbox() }
-                Toggle("Open at login", isOn: Binding(get: { model.openAtLogin }, set: { model.openAtLogin = $0 }))
+                Toggle("Open at login", isOn: Binding(get: { model.openAtLogin }, set: { model.setOpenAtLogin($0) }))
                 // Rebuilt every second with the panel, so it shows the live Calendar permission.
                 let calendar = model.calendarState
                 Toggle("Name meetings from Calendar", isOn: Binding(get: { calendar != .off },
@@ -761,6 +931,14 @@ struct Panel: View {
                     Button("Allow Calendar access…") { model.allowCalendar() }
                 } else if calendar == .denied {
                     Button("Calendar access is off: Open Privacy Settings…") { CalendarNames.shared.openPrivacySettings() }
+                }
+                if model.voicesAvailable {
+                    Menu("Known voices") {
+                        if model.knownVoices.isEmpty { Text("None yet") }
+                        ForEach(model.knownVoices, id: \.self) { person in
+                            Menu(person) { Button("Forget…") { model.forgetVoice(person) }.disabled(model.busy != nil) }
+                        }
+                    }
                 }
                 Button("Open log") { model.openLog() }
                 Divider()
@@ -774,20 +952,51 @@ struct Panel: View {
     }
 }
 
-/// The tags text field. An NSTextField so arrows/Return/Tab/Esc can drive the suggestions
+/// The tags text field (and the voices' name fields). An NSTextField so arrows/Return/Tab/Esc can drive the suggestions
 /// (SwiftUI's TextField doesn't hand those keys over reliably on macOS).
 struct TagField: NSViewRepresentable {
     enum Key { case up, down, accept, cancel }
     @Binding var text: String
+    var placeholder = "e.g. pricing, q4"
+    /// Takes the cursor when it appears and when the panel opens. Off: only when clicked or tabbed into.
+    var autofocus = true
+    var label: String?
+    var onFocus: ((Bool) -> Void)?
     /// Returns true when the key was handled.
     var onKey: (Key) -> Bool
 
     final class Field: NSTextField {
+        var autofocus = true
+        var onFocus: ((Bool) -> Void)?
+        // AppKit doesn't report the end of editing when a field without changes is disabled or removed.
+        override var isEnabled: Bool {
+            didSet { if oldValue && !isEnabled { lostFocus() } }
+        }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if window != nil && newWindow == nil { lostFocus() }
+        }
+        private func lostFocus() {
+            if let onFocus { DispatchQueue.main.async { onFocus(false) } }
+        }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            focusSoon()
+            if autofocus { focusSoon() }
         }
         func focusSoon() { DispatchQueue.main.async { self.window?.makeFirstResponder(self) } }
+        /// A new key window gives its first field the cursor; without autofocus, only a click or
+        /// key press in this window may.
+        override var acceptsFirstResponder: Bool {
+            guard super.acceptsFirstResponder else { return false }
+            if autofocus { return true }
+            guard let e = NSApp.currentEvent, e.window === window else { return false }
+            return e.type == .leftMouseDown || e.type == .keyDown
+        }
+        override func becomeFirstResponder() -> Bool {
+            let ok = super.becomeFirstResponder()
+            if ok, let onFocus { DispatchQueue.main.async { onFocus(true) } }
+            return ok
+        }
     }
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
@@ -796,6 +1005,9 @@ struct TagField: NSViewRepresentable {
         init(_ parent: TagField) { self.parent = parent }
         func controlTextDidChange(_ note: Notification) {
             if let f = note.object as? NSTextField { parent.text = f.stringValue }
+        }
+        func controlTextDidEndEditing(_ note: Notification) {
+            if let onFocus = parent.onFocus { DispatchQueue.main.async { onFocus(false) } }
         }
         func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
             switch sel {
@@ -813,11 +1025,15 @@ struct TagField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Field {
         let f = Field()
-        f.placeholderString = "e.g. pricing, q4"
+        f.placeholderString = placeholder
+        f.autofocus = autofocus
+        f.onFocus = onFocus
+        if let label { f.setAccessibilityLabel(label) }
         f.bezelStyle = .roundedBezel
         f.delegate = context.coordinator
         f.lineBreakMode = .byTruncatingHead
         f.cell?.isScrollable = true
+        guard autofocus else { return f }
         // Reopening the panel: put the cursor back in the field.
         context.coordinator.observer = NotificationCenter.default.addObserver(
             forName: NSPopover.didShowNotification, object: nil, queue: .main) { [weak f] _ in f?.focusSoon() }
@@ -826,6 +1042,8 @@ struct TagField: NSViewRepresentable {
 
     func updateNSView(_ f: Field, context: Context) {
         context.coordinator.parent = self
+        f.onFocus = onFocus
+        f.isEnabled = context.environment.isEnabled
         guard f.stringValue != text else { return }
         f.stringValue = text
         f.currentEditor()?.selectedRange = NSRange(location: (text as NSString).length, length: 0) // cursor at the end
@@ -833,6 +1051,466 @@ struct TagField: NSViewRepresentable {
 
     static func dismantleNSView(_ f: Field, coordinator: Coordinator) {
         if let o = coordinator.observer { NotificationCenter.default.removeObserver(o) }
+    }
+}
+
+// MARK: - Voices
+// Who is talking on the call, from `meet voices`. The app only shows what the CLI answers and
+// sends names back. Voice ids belong to one scan (its token), so nothing typed for one scan
+// may end up on a voice of another: rescans wait while a name is being typed.
+
+/// `status --json` → `voices`. Decoded field by field: a surprise in here must not break the status.
+struct VoicesStatus: Decodable, Equatable {
+    let available: Bool
+    let people: [String]
+
+    enum Key: String, CodingKey { case available, people }
+    init(from decoder: Decoder) throws {
+        let c = try? decoder.container(keyedBy: Key.self)
+        available = (try? c?.decode(Bool.self, forKey: .available)) ?? false
+        people = (try? c?.decode([String].self, forKey: .people)) ?? []
+    }
+}
+
+struct VoiceClip: Decodable {
+    let file: String
+    let start: Double
+    let end: Double
+}
+
+struct Voice: Decodable {
+    enum State { case recognized, new, listening }
+    let id: String
+    var name: String?
+    var state: State
+    let seconds: Double?
+    let last_end: Double? // seconds into the system track
+    let clip: VoiceClip?
+
+    enum Key: String, CodingKey { case id, name, state, seconds, last_end, clip }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try? c.decode(String.self, forKey: .name)
+        seconds = try? c.decode(Double.self, forKey: .seconds)
+        last_end = try? c.decode(Double.self, forKey: .last_end)
+        clip = try? c.decode(VoiceClip.self, forKey: .clip)
+        switch try? c.decode(String.self, forKey: .state) {
+        case "recognized" where name?.isEmpty == false: state = .recognized
+        case "new": state = .new
+        default: state = .listening // anything unknown: nothing to act on
+        }
+    }
+}
+
+/// `meet voices scan --json`
+struct VoiceScan: Decodable {
+    let available: Bool
+    let token: String
+    let final: Bool
+    var voices: [Voice]
+
+    private struct Maybe: Decodable { // one odd voice doesn't hide the others
+        let voice: Voice?
+        init(from decoder: Decoder) throws { voice = try? Voice(from: decoder) }
+    }
+    enum Key: String, CodingKey { case available, token, final, voices }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        available = (try? c.decode(Bool.self, forKey: .available)) ?? false
+        token = (try? c.decode(String.self, forKey: .token)) ?? ""
+        final = (try? c.decode(Bool.self, forKey: .final)) ?? false
+        voices = ((try? c.decode([Maybe].self, forKey: .voices)) ?? []).compactMap(\.voice)
+    }
+}
+
+/// The voices of one recording: the last scan, the names being typed, and the CLI calls.
+/// Main thread only, except the CLI calls themselves.
+final class VoiceSession: ObservableObject {
+    static let staleCode: Int32 = 3 // `voices name/reject`: that token's scan is gone
+    private static var scanning = false // one at a time, across recordings
+
+    let recording: String
+    @Published private(set) var scan: VoiceScan?
+    @Published private(set) var unavailable = false
+    @Published private(set) var failed = false       // the last scan didn't work
+    @Published private(set) var saving: String?      // voice whose name (or "not them") is being saved
+    @Published private(set) var error: String?
+    @Published private(set) var note: String?
+    @Published private(set) var drafts: [String: String] = [:] // typed, not saved; keyed by voice id of `scan`
+    @Published var focused: String?                  // voice whose field has the cursor
+    private(set) var unsaved: [String] = []          // names lost to a stale scan, offered again
+
+    private let run: ([String]) -> (code: Int32, out: String, err: String)
+    private var lastScan = Date.distantPast
+    private var due = false     // rescan as soon as nothing is being typed
+    private var skipped: [String: String] = [:] // voice id -> name `saveAll` couldn't save
+    private var generation = 0  // changes with every name saved: a scan started before that is outdated
+
+    init(recording: String, run: @escaping ([String]) -> (code: Int32, out: String, err: String) = CLI.run) {
+        self.recording = recording
+        self.run = run
+    }
+
+    var isFinal: Bool { scan?.final == true }
+    var hasDrafts: Bool { drafts.values.contains { !VoiceSession.clean($0).isEmpty } }
+    private var held: Bool { focused != nil || hasDrafts || saving != nil }
+
+    static func clean(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func setDraft(_ id: String, _ text: String) {
+        guard saving != id, drafts[id] ?? "" != text else { return }
+        drafts[id] = text
+        error = nil
+        if !VoiceSession.clean(text).isEmpty { note = nil }
+    }
+
+    // MARK: Scanning
+
+    func scanIfDue(maxAge: TimeInterval) {
+        guard !held, !VoiceSession.scanning, due || Date().timeIntervalSince(lastScan) >= maxAge else { return }
+        VoiceSession.scanning = true
+        due = false
+        let started = generation
+        DispatchQueue.global(qos: .utility).async {
+            let r = self.run(["voices", "scan", self.recording, "--json"])
+            let decoded = r.code == 0 ? try? JSONDecoder().decode(VoiceScan.self, from: Data(r.out.utf8)) : nil
+            DispatchQueue.main.async {
+                VoiceSession.scanning = false
+                self.lastScan = Date()
+                // Typing started, or a name was saved, while this ran: keep the rows as they are.
+                if self.held || self.generation != started { self.due = true; return }
+                self.failed = decoded?.available != true
+                self.unavailable = decoded?.available == false && self.scan == nil
+                // A failed scan keeps the last rows; it's tried again next time.
+                guard let decoded, decoded.available else { return }
+                self.scan = decoded
+                self.skipped = [:]
+                self.drafts = [:] // only blanks: anything typed would have held this
+            }
+        }
+    }
+
+    // MARK: Naming
+
+    /// Saves the name typed for a voice, for the scan its row came from.
+    func save(_ id: String, done: @escaping (Bool) -> Void = { _ in }) {
+        let name = VoiceSession.clean(drafts[id] ?? "")
+        guard let scan, !name.isEmpty else { return done(false) }
+        send(id, ["voices", "name", id, "--token=\(scan.token)", "--name=\(name)", "--recording=\(recording)", "--json"],
+             failure: "Couldn't save \"\(name)\".") { out in
+            struct Saved: Decodable { let name: String? }
+            let saved = (try? JSONDecoder().decode(Saved.self, from: Data(out.utf8)))?.name
+            self.drafts[id] = nil
+            self.unsaved.removeAll { $0.lowercased() == name.lowercased() }
+            self.update(id, name: saved ?? name)
+            Model.shared.refresh() // the list of known people
+        } done: { done($0) }
+    }
+
+    /// Typed names that `saveAll` hasn't already failed to save as they are.
+    private var untried: [String] {
+        drafts.filter { id, text in
+            let name = VoiceSession.clean(text)
+            return !name.isEmpty && skipped[id] != name
+        }.keys.sorted()
+    }
+    var hasUntried: Bool { !untried.isEmpty }
+
+    /// Every typed name, one after the other. Answers nil when all were saved, else what went
+    /// wrong; the names that failed are left out next time, unless they're edited.
+    func saveAll(problems: [String] = [], done: @escaping (String?) -> Void) {
+        if saving != nil { // a row's own Save is still running
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.saveAll(problems: problems, done: done) }
+        }
+        guard let id = untried.first else { return done(problems.isEmpty ? nil : problems.joined(separator: " ")) }
+        skipped[id] = VoiceSession.clean(drafts[id] ?? "")
+        save(id) { ok in
+            if ok { self.skipped[id] = nil }
+            // One line in the panel says it all, instead of a second one in the group.
+            let problem = ok ? nil : self.error ?? self.note ?? "Couldn't save a name."
+            self.error = nil
+            self.saveAll(problems: problems + (problem.map { [$0] } ?? []), done: done)
+        }
+    }
+
+    /// A person was deleted: their rows ask for a name again, and a scan already running is outdated.
+    func forgotten(_ name: String) {
+        generation += 1
+        due = true
+        unsaved.removeAll { $0.lowercased() == name.lowercased() }
+        for i in scan?.voices.indices ?? 0..<0 where scan?.voices[i].name?.lowercased() == name.lowercased() {
+            scan?.voices[i].name = nil
+            scan?.voices[i].state = .new
+        }
+    }
+
+    /// "Not Arthur": this voice doesn't get that name again in this recording.
+    func reject(_ id: String) {
+        guard let scan else { return }
+        send(id, ["voices", "reject", id, "--token=\(scan.token)", "--recording=\(recording)"],
+             failure: "Couldn't save that.") { _ in self.update(id, name: nil) }
+    }
+
+    private func update(_ id: String, name: String?) {
+        guard let i = scan?.voices.firstIndex(where: { $0.id == id }) else { return }
+        scan?.voices[i].name = name
+        scan?.voices[i].state = name == nil ? .new : .recognized
+        due = isFinal // cheap then (nothing is analyzed again), and other voices may match now
+    }
+
+    private func send(_ id: String, _ args: [String], failure: String,
+                      ok: @escaping (String) -> Void, done: @escaping (Bool) -> Void = { _ in }) {
+        guard saving == nil else { return done(false) }
+        saving = id
+        error = nil
+        note = nil
+        generation += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.run(args)
+            DispatchQueue.main.async {
+                self.saving = nil
+                self.focused = nil // every field was disabled meanwhile
+                switch r.code {
+                case 0: ok(r.out)
+                case VoiceSession.staleCode: self.startOver()
+                default: self.error = r.err.isEmpty ? failure : "\(failure) \(r.err)" + (".!?".contains(r.err.last!) ? "" : ".")
+                }
+                done(r.code == 0)
+            }
+        }
+    }
+
+    /// The rows on screen are from a scan that's gone. The typed names can't be matched to the
+    /// new voices safely, so say which ones weren't saved and offer them as suggestions.
+    private func startOver() {
+        let names = drafts.values.map(VoiceSession.clean).filter { !$0.isEmpty }.sorted()
+        unsaved = names + unsaved.filter { !names.contains($0) }
+        drafts = [:]
+        skipped = [:]
+        focused = nil
+        scan = nil
+        due = true
+        note = names.isEmpty ? "The voices changed. Checking again."
+            : "Not saved: \(names.joined(separator: ", ")). The voices changed, so please name them again."
+        scanIfDue(maxAge: 0)
+    }
+}
+
+/// Plays a few seconds of a voice, only on click in the tags step. Never while recording: the
+/// recorder captures everything the Mac plays.
+final class ClipPlayer: ObservableObject {
+    static let shared = ClipPlayer()
+    static let maxLength: TimeInterval = 8
+    @Published private(set) var playing: String?
+    private var player: AVAudioPlayer?
+    private var end: DispatchWorkItem?
+
+    func toggle(_ key: String, _ clip: VoiceClip) {
+        let wasPlaying = playing == key
+        stop()
+        guard !wasPlaying, clip.end > clip.start, Model.shared.recording == nil,
+              let p = try? AVAudioPlayer(contentsOf: URL(fileURLWithPath: clip.file)) else { return }
+        p.currentTime = max(0, clip.start)
+        guard p.play() else { return }
+        player = p
+        playing = key
+        let work = DispatchWorkItem { [weak self] in self?.stop() }
+        end = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(clip.end - clip.start, ClipPlayer.maxLength), execute: work)
+    }
+
+    func stop() {
+        end?.cancel()
+        end = nil
+        player?.stop()
+        player = nil
+        if playing != nil { playing = nil }
+    }
+}
+
+struct VoicesGroup: View {
+    @ObservedObject var session: VoiceSession
+    @ObservedObject private var player = ClipPlayer.shared
+    let people: [String]
+    /// Seconds recorded so far, for "spoke 12 s ago". Nil in the tags step.
+    let position: Double?
+    var canPlay = false
+    var compact = false // fewer rows, when a recording is also on the panel
+    @State private var picked: Int? // highlighted name suggestion
+
+    private var maxNew: Int { compact ? 1 : 3 }
+    private var maxRecognized: Int { compact ? 1 : 3 }
+
+    var body: some View {
+        if !session.unavailable {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Voices").font(.caption).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+                if let note = session.note {
+                    Label(note, systemImage: "arrow.clockwise").font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(shown, id: \.id) { v in
+                    Group {
+                        if v.state == .recognized { recognizedRow(v, v.name ?? "") } else { newRow(v) }
+                    }
+                    .id((session.scan?.token ?? "") + "/" + v.id) // never reuse a field for another scan's voice
+                }
+                if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+                if let error = session.error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: session.focused) { picked = nil }
+        }
+    }
+
+    private var voices: [Voice] { session.scan?.voices ?? [] }
+
+    /// Most heard first, as the CLI sorts them. A row with typed text always shows.
+    private var shown: [Voice] {
+        var new = 0, recognized = 0
+        return voices.filter { v in
+            switch v.state {
+            case .new:
+                new += 1
+                return new <= maxNew || session.focused == v.id || !(session.drafts[v.id] ?? "").isEmpty
+            case .recognized:
+                recognized += 1
+                return recognized <= maxRecognized
+            case .listening: return false
+            }
+        }
+    }
+
+    /// The last line: voices without a row of their own.
+    private var status: String? {
+        let listening = voices.filter { $0.state == .listening }.count
+        let more = voices.count - listening - shown.count
+        var parts: [String] = []
+        if more > 0 { parts.append("\(more) more \(more == 1 ? "voice" : "voices")") }
+        if session.isFinal {
+            if listening > 0 { parts.append("\(listening) spoke too little to name") }
+            else if voices.isEmpty { parts.append("No voices to name.") }
+        } else if listening > 0 {
+            parts.append("Listening to \(listening) more \(listening == 1 ? "voice" : "voices")…")
+        } else if voices.isEmpty {
+            parts.append(session.failed ? "Couldn't check the voices. Trying again soon."
+                         : position == nil ? "Checking the voices…" : "Listening for voices…")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func recognizedRow(_ v: Voice, _ name: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Recognized")
+            Text(name).lineLimit(1).truncationMode(.tail).layoutPriority(1).help(name)
+            Spacer(minLength: 8)
+            Button("Not \(VoicesGroup.short(name))") { session.reject(v.id) }
+                .buttonStyle(.link).font(.caption)
+                .fixedSize() // a link button wraps instead of truncating
+                .disabled(session.saving != nil)
+                .help("This isn't \(name). The voice won't get that name again in this recording.")
+                .accessibilityLabel("Not \(name)")
+            playButton(v, name)
+        }
+    }
+
+    private func newRow(_ v: Voice) -> some View {
+        let text = session.drafts[v.id] ?? ""
+        let empty = VoiceSession.clean(text).isEmpty
+        let list = session.focused == v.id ? suggestions(text) : []
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.crop.circle.badge.questionmark").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("New voice").foregroundStyle(.primary) + Text(detail(v)).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                playButton(v, "this voice")
+            }
+            .font(.caption).monospacedDigit().lineLimit(1)
+            HStack(spacing: 8) {
+                TagField(text: Binding(get: { text }, set: { session.setDraft(v.id, $0); session.focused = v.id; picked = nil }),
+                         placeholder: "Who is this?", autofocus: false, label: "Name for the new voice\(detail(v))",
+                         onFocus: { on in
+                             if on { session.focused = v.id } else if session.focused == v.id { session.focused = nil }
+                         },
+                         onKey: { key($0, v, list) })
+                Button(session.saving == v.id ? "Saving…" : "Save") { session.save(v.id) }
+                    .disabled(empty)
+            }
+            .disabled(session.saving != nil)
+            if !list.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(list.enumerated()), id: \.element) { i, person in
+                        Text(person)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(i == picked ? Color.accentColor.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                            .contentShape(Rectangle())
+                            .onTapGesture { session.setDraft(v.id, person) }
+                            .accessibilityAddTraits(.isButton)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func playButton(_ v: Voice, _ who: String) -> some View {
+        if position == nil, let clip = v.clip {
+            let key = session.recording + "/" + v.id, on = player.playing == key
+            Button { player.toggle(key, clip) } label: { Image(systemName: on ? "stop.circle" : "play.circle").font(.body) }
+                .buttonStyle(.borderless)
+                .disabled(!canPlay)
+                .help(canPlay ? "Play a few seconds of \(who)" : "Not available while recording")
+                .accessibilityLabel(on ? "Stop playing" : "Play a few seconds of \(who)")
+        }
+    }
+
+    /// First name, cut to fit beside the full one.
+    static func short(_ name: String) -> String {
+        let first = name.split(separator: " ").first.map(String.init) ?? name
+        return first.count > 14 ? first.prefix(13) + "…" : first
+    }
+
+    private func detail(_ v: Voice) -> String {
+        guard let position else { return v.seconds.map { " · spoke for \(VoicesGroup.time($0))" } ?? "" }
+        guard let last = v.last_end else { return "" }
+        let ago = position - last
+        return ago < 5 ? " · speaking just now" : " · spoke \(VoicesGroup.time(ago)) ago"
+    }
+
+    static func time(_ t: Double) -> String {
+        t < 60 ? "\(max(1, Int(t))) s" : t < 3600 ? "\(Int(t / 60)) min" : "\(Int(t / 3600)) h \(Int(t) % 3600 / 60) min"
+    }
+
+    /// Names a stale scan dropped, then known people, matching what's typed (all of them when empty).
+    private func suggestions(_ text: String) -> [String] {
+        let typed = VoiceSession.clean(text).lowercased()
+        let all = session.unsaved + people.filter { !session.unsaved.contains($0) }
+        guard !typed.isEmpty else { return Array(all.prefix(3)) }
+        let known = all.filter { $0.lowercased() != typed }
+        return Array((known.filter { $0.lowercased().hasPrefix(typed) }
+                      + known.filter { !$0.lowercased().hasPrefix(typed) && $0.lowercased().contains(typed) }).prefix(3))
+    }
+
+    /// Return never saves. Nothing is highlighted until ↓, so typing "Ana" + Return can't turn into "Anabela".
+    private func key(_ key: TagField.Key, _ v: Voice, _ list: [String]) -> Bool {
+        switch key {
+        case .up, .down:
+            guard !list.isEmpty else { return false }
+            picked = picked.map { ($0 + (key == .down ? 1 : list.count - 1)) % list.count } ?? (key == .down ? 0 : list.count - 1)
+        case .accept:
+            guard let i = picked, i < list.count else { return false }
+            session.setDraft(v.id, list[i])
+            picked = nil
+        case .cancel:
+            guard !(session.drafts[v.id] ?? "").isEmpty else { return false } // empty: Esc closes the panel
+            session.setDraft(v.id, "")
+        }
+        return true
     }
 }
 
@@ -1050,7 +1728,7 @@ final class Safeguards: NSObject, NSWindowDelegate {
 
     private let model = Model.shared
     private let bars = EdgeBars()
-    private var panel: PassivePanel?
+    private var panel: PassivePanel? { didSet { model.bannerShown = panel != nil } }
     private var recordingID: String?
     private var nextCheckIn = Safeguards.firstCheckIn
     private var wasQuiet = false
@@ -1077,7 +1755,7 @@ final class Safeguards: NSObject, NSWindowDelegate {
     /// Called after every Model change.
     func update() {
         // Hide as soon as Stop is pressed in the app, not only once `meet stop` returns.
-        guard model.isRecording, model.busy != "Stopping…", let r = model.recording else {
+        guard model.isRecording, !model.isEnding, let r = model.recording else {
             bars.hide()
             closeCheckIn()
             recordingID = nil
@@ -1947,6 +2625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observer = Model.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.updateButton(); self?.safeguards.update(); self?.detector.update() }
         }
+        Model.shared.onTick = { [weak self] in self?.updateButton(); self?.safeguards.update() }
         safeguards.onCallEndedStop = { [weak self] in self?.detector.callEndedStop() }
         detector.start()
         Model.shared.defaultOpenAtLogin()

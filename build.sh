@@ -3,9 +3,14 @@
 # ad-hoc signed. Each target is skipped if it's newer than its sources (pass
 # --force to rebuild both): macOS ties the recorder's mic/system-audio grants to
 # its signature, so every rebuild of it can trigger the permission prompts again.
+# Pass --voices to also build bin/meet-voices (who is speaking; optional). Once it exists, it is
+# rebuilt when its sources change. It needs Swift 6.1+ and fetches FluidAudio from GitHub.
 set -euo pipefail
 cd "$(dirname "$0")"
-FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
+FORCE=0; VOICES=0
+for arg in "$@"; do
+  case "$arg" in --force) FORCE=1 ;; --voices) VOICES=1 ;; *) echo "unknown option: $arg" >&2; exit 2 ;; esac
+done
 TARGET="$(uname -m)-apple-macos14.2"
 mkdir -p bin
 
@@ -27,6 +32,26 @@ if stale bin/meet-capture capture/main.swift capture/Info.plist; then
   echo "built bin/meet-capture"
 else
   echo "bin/meet-capture is up to date"
+fi
+
+# Voice recognition helper. Optional, so a failure here never stops the rest of the build.
+VOICE_SRC=(voices/Package.swift voices/Package.resolved voices/Sources/meet-voices/main.swift)
+if { [ "$VOICES" = 1 ] || [ -e bin/meet-voices ]; } && stale bin/meet-voices "${VOICE_SRC[@]}"; then
+  WORK=$(mktemp -d)
+  # No keychain, netrc or git credential helper: the package is public, and SwiftPM would
+  # otherwise ask for the user's GitHub password.
+  if GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='' \
+      swift build -c release --package-path voices --scratch-path "$WORK/build" --disable-keychain --disable-netrc \
+        --only-use-versions-from-resolved-file >"$WORK/log" 2>&1 \
+    && cp "$WORK/build/release/meet-voices" bin/.meet-voices.new \
+    && codesign --force --sign - --identifier local.meet.voices bin/.meet-voices.new 2>>"$WORK/log"; then
+    mv -f bin/.meet-voices.new bin/meet-voices
+    echo "built bin/meet-voices"
+  else
+    tail -20 "$WORK/log" >&2 || true
+    echo "warning: bin/meet-voices didn't build; transcripts won't have names (everything else works)" >&2
+  fi
+  rm -rf "${WORK:?}"
 fi
 
 # Menu bar app. The path of this repo's `meet` script is baked into Info.plist.
